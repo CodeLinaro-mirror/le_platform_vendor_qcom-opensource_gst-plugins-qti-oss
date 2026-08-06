@@ -13,7 +13,7 @@ check_include_file_cxx("media/drm/DrmAPI.h" HAVE_DRM_API_H)
 
 # Check whether CDM libs are present.
 include(CheckIncludeFileCXX)
-check_include_file_cxx("ce_cdm/cdm.h" HAVE_CDM_H)
+check_include_file_cxx("cdm.h" HAVE_CDM_H)
 
 # Check whether Auto-framing libs are present.
 include(CheckIncludeFileCXX)
@@ -65,6 +65,7 @@ endif () # ENABLE_CAMERA AND ENABLE_VIDEO_ENCODE AND ENABLE_DISPLAY
 if (ENABLE_CAMERA AND (ENABLE_VIDEO_ENCODE OR ENABLE_DISPLAY))
   add_subdirectory(gst-add-remove-streams-runtime)
   add_subdirectory(gst-camera-prebuffered-data-app)
+  add_subdirectory(gst-camera-360-prebuffered-data-app)
   add_subdirectory(gst-activate-deactivate-streams-runtime)
   add_subdirectory(gst-shdr-app)
   add_subdirectory(gst-camera-burst-intervalcapture-example)
