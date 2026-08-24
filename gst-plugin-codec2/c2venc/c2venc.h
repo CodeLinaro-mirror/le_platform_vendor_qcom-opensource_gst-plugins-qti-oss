@@ -89,6 +89,7 @@ struct _GstC2VEncoder {
   gboolean             time_delta_based_rc;
   /// Extra Codec2 parameters set by name.
   GstStructure         *xtraparams;
+  guint32              quality;
 };
 
 struct _GstC2VEncoderClass {
