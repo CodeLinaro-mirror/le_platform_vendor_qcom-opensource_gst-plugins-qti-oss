@@ -83,7 +83,8 @@
     "appsink name=umdvsink"
 
 #define GST_NON_ML_VIDEO_PIPELINE "qtiqmmfsrc name=camsrc " \
-    "camsrc. ! capsfilter name=mlfilter caps=video/x-raw(memory:GBM),format=NV12,width=1280,height=720,framerate=30/1 ! fakesink " \
+    "camsrc. ! capsfilter name=mlfilter caps=video/x-raw(memory:GBM),format=NV12,width=1280,height=720,framerate=30/1 ! " \
+    "queue name=camsrc_queue ! fakesink name=fakesink " \
     "camsrc. ! capsfilter name=umdvfilter ! queue name=vqueue ! qtivtransform name=vtransform ! queue name=umdvqueue ! " \
     "appsink name=umdvsink"
 
@@ -1372,9 +1373,11 @@ create_video_pipeline (GstServiceContext * srvctx)
 
   element = gst_bin_get_by_name (GST_BIN (srvctx->vpipeline), "mlsink");
   // Set emit-signals property and connect a callback to the new-sample signal.
-  g_object_set (G_OBJECT (element), "emit-signals", TRUE, NULL);
-  g_signal_connect (element, "new-sample", G_CALLBACK (ml_new_sample), srvctx);
-  gst_object_unref (element);
+  if (element != NULL) {
+    g_object_set (G_OBJECT (element), "emit-signals", TRUE, NULL);
+    g_signal_connect (element, "new-sample", G_CALLBACK (ml_new_sample), srvctx);
+    gst_object_unref (element);
+  }
 
   element = gst_bin_get_by_name (GST_BIN (srvctx->vpipeline), "umdvsink");
   // Set emit-signals property and connect a callback to the new-sample signal.
@@ -1437,6 +1440,12 @@ ml_reconfigure_pipeline (GstServiceContext * srvctx, gboolean enable)
 
   // Use the existance of fakesink as indicator for ML status.
   plugin = gst_bin_get_by_name (GST_BIN (pipeline), "fakesink");
+
+  if (enable == (plugin == NULL)) {
+    if (plugin != NULL)
+      gst_object_unref (plugin);
+    return TRUE;
+  }
 
   if (enable && (plugin != NULL)) {
     GParamSpec *propspecs = NULL;
