@@ -1943,6 +1943,49 @@ bool GstC2Utils::PackPayload(uint32_t type, std::unique_ptr<C2Param>& c2param,
   return TRUE;
 }
 
+std::map<std::string, std::any>
+GstC2Utils::StructureToMap (const GstStructure* structure)
+{
+  std::map<std::string, std::any> fields;
+
+  if (structure == nullptr)
+    return fields;
+
+  gint n_fields = gst_structure_n_fields (structure);
+
+  for (gint idx = 0; idx < n_fields; idx++) {
+    const gchar *name = gst_structure_nth_field_name (structure, idx);
+    const GValue *gvalue = gst_structure_get_value (structure, name);
+    std::any value;
+
+    if (G_VALUE_HOLDS_INT (gvalue)) {
+      value = g_value_get_int (gvalue);
+    } else if (G_VALUE_HOLDS_UINT (gvalue)) {
+      value = g_value_get_uint (gvalue);
+    } else if (G_VALUE_HOLDS_INT64 (gvalue)) {
+      value = g_value_get_int64 (gvalue);
+    } else if (G_VALUE_HOLDS_UINT64 (gvalue)) {
+      value = g_value_get_uint64 (gvalue);
+    } else if (G_VALUE_HOLDS_FLOAT (gvalue)) {
+      value = g_value_get_float (gvalue);
+    } else if (G_VALUE_HOLDS_DOUBLE (gvalue)) {
+      value = static_cast<gfloat> (g_value_get_double (gvalue));
+    } else if (G_VALUE_HOLDS_BOOLEAN (gvalue)) {
+      value = static_cast<guint> (g_value_get_boolean (gvalue));
+    } else if (G_VALUE_HOLDS_STRING (gvalue)) {
+      const gchar *string = g_value_get_string (gvalue);
+      value = std::string (string != NULL ? string : "");
+    } else {
+      GST_WARNING ("Cannot represent field '%s' of type '%s' as std::any",
+          name, G_VALUE_TYPE_NAME (gvalue));
+    }
+
+    fields.insert_or_assign (std::string (name), std::move (value));
+  }
+
+  return fields;
+}
+
 bool GstC2Utils::ImportHandleInfo(GstBuffer* buffer,
                                   ::android::C2HandleGBM* handle,
                                   uint32_t n_subframes) {

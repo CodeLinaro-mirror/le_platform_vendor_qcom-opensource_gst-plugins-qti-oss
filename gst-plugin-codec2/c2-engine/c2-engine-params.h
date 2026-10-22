@@ -107,6 +107,7 @@ enum {
   GST_C2_PARAM_VIDEO_FENCE,          // GstC2VideoFence
   GST_C2_PARAM_VIDEO_FENCE_TYPE_INFO, // GstC2VideoFenceTypeInfo
   GST_C2_PARAM_END_OF_PICTURE_MARKER, // gboolean
+  GST_C2_PARAM_XTRAPARAMS,           // const GValue * (GST_TYPE_ARRAY of GstStructure)
 };
 
 typedef enum {

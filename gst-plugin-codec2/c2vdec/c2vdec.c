@@ -29,6 +29,7 @@ enum
   PROP_0,
   PROP_SECURE,
   PROP_SLICE,
+  PROP_XTRAPARAMS
 };
 
 static GstStaticPadTemplate gst_c2_vdec_sink_pad_template =
@@ -234,6 +235,12 @@ gst_c2_vdec_setup_parameters (GstC2VDecoder * c2vdec,
       GST_ERROR_OBJECT (c2vdec, "Failed to set video output fence type parameter!");
       return FALSE;
     }
+  }
+
+  if (gst_value_array_get_size (&c2vdec->xtraparams) > 0) {
+    if (!gst_c2_engine_set_parameter (c2vdec->engine,
+            GST_C2_PARAM_XTRAPARAMS, &c2vdec->xtraparams))
+      GST_WARNING_OBJECT (c2vdec, "Some extra parameters could not be set!");
   }
 
   return TRUE;
@@ -681,6 +688,9 @@ gst_c2_vdec_set_property (GObject * object, guint prop_id, const GValue * value,
     case PROP_SLICE:
       c2vdec->slice = g_value_get_boolean (value);
       break;
+    case PROP_XTRAPARAMS:
+      g_value_copy (value, &c2vdec->xtraparams);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -700,6 +710,9 @@ gst_c2_vdec_get_property (GObject * object, guint prop_id, GValue * value,
     case PROP_SLICE:
       g_value_set_boolean (value, c2vdec->slice);
       break;
+    case PROP_XTRAPARAMS:
+      g_value_copy (&c2vdec->xtraparams, value);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -718,6 +731,8 @@ gst_c2_vdec_finalize (GObject * object)
     gst_c2_engine_free (c2vdec->engine);
 
   g_free (c2vdec->name);
+
+  g_value_unset (&c2vdec->xtraparams);
 
   gst_buffer_list_unref (c2vdec->incomplete_buffers);
 
@@ -755,6 +770,16 @@ gst_c2_vdec_class_init (GstC2VDecoderClass * klass)
         "slices as output instead of access units", DEFAULT_PROP_SLICE,
         G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_READY));
 
+  g_object_class_install_property (gobject, PROP_XTRAPARAMS,
+      gst_param_spec_array ("extra-params", "Extra Parameters",
+          "Set arbitrary Codec2 parameters by name, as an array of GstStructure "
+          "in which each structure is named after a parameter and its fields "
+          "hold the values to set, e.g. '<(GstStructure)\"vendor.qti-ext-enc-"
+          "low-latency,enable=(int)1,value=(int)1\", ...>'.",
+          g_param_spec_boxed ("param", "Parameter", "Named Codec2 parameter",
+              GST_TYPE_STRUCTURE, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS),
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_READY));
+
   vdec_class->start = GST_DEBUG_FUNCPTR (gst_c2_vdec_start);
   vdec_class->stop = GST_DEBUG_FUNCPTR (gst_c2_vdec_stop);
   vdec_class->flush = GST_DEBUG_FUNCPTR (gst_c2_vdec_flush);
@@ -770,6 +795,8 @@ gst_c2_vdec_init (GstC2VDecoder *c2vdec)
   c2vdec->engine = NULL;
 
   c2vdec->outstate = NULL;
+
+  g_value_init (&c2vdec->xtraparams, GST_TYPE_ARRAY);
 
   c2vdec->incomplete_buffers = gst_buffer_list_new ();
 
