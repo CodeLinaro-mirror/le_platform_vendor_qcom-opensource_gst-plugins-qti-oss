@@ -152,9 +152,6 @@ gst_c2_engine_wait_buffer_fence (GstC2Engine * engine_, GstBuffer * buffer,
   GstC2BufferQData *qdata = NULL;
   c2_status_t status = C2_OK;
 
-  g_return_val_if_fail (engine_ != NULL, FALSE);
-  g_return_val_if_fail (buffer != NULL, FALSE);
-
   qdata = reinterpret_cast<GstC2BufferQData*>(gst_mini_object_get_qdata (
       GST_MINI_OBJECT (buffer), gst_c2_buffer_qdata_quark ()));
 
@@ -664,8 +661,8 @@ gst_c2_engine_queue (GstC2Engine * engine, GstC2QueueItem * item)
     flags |= C2FrameData::FLAG_DROP_FRAME;
 
   // distinguish between VCL and non-VCL(SPS, PPS .etc) NAL input
-  if (GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_HEADER) &&
-      GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_DELTA_UNIT))
+  if ((item->alignment == GST_C2_ALIGNMENT_NAL) &&
+      GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_HEADER))
     flags |= C2FrameData::FLAG_CODEC_CONFIG;
 
   if (GST_CLOCK_TIME_IS_VALID (GST_BUFFER_DTS (buffer)))

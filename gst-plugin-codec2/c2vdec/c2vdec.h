@@ -37,9 +37,16 @@ struct _GstC2VDecoder {
 
   /// List of incomplete buffers.
   GstBufferList      *incomplete_buffers;
+  /// Thread to wait fence
+  GstTask            *task_wait_fence;
+  GRecMutex          fence_task_lock;
+  GAsyncQueue        *fence_buffers;
 
   /// Negotiated output resolution, format, etc.
   GstVideoCodecState *outstate;
+
+  /// Process unit
+  GStC2Alignment     alignment;
 
   /// Properties
   gboolean           secure;

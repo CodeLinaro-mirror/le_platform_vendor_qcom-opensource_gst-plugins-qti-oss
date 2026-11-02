@@ -273,6 +273,90 @@ gst_c2_vdec_event_handler (guint type, gpointer payload, gpointer userdata)
 }
 
 static void
+gst_c2_vdec_buffer_fence_available (GstC2VDecoder *c2vdec, GstVideoCodecFrame *frame)
+{
+  GstVideoCodecFrame *old_frame = NULL;
+  GstFlowReturn ret = GST_FLOW_OK;
+  guint32 index = frame->system_frame_number;
+
+  GST_LOG_OBJECT (c2vdec, "Frame number : %d, pts: %" GST_TIME_FORMAT
+      ", dts: %" GST_TIME_FORMAT, frame->system_frame_number,
+      GST_TIME_ARGS (frame->pts), GST_TIME_ARGS (frame->dts));
+
+  // release old input frames
+  old_frame = gst_video_decoder_get_oldest_frame (GST_VIDEO_DECODER (c2vdec));
+
+  while (old_frame->system_frame_number < index) {
+    gst_video_decoder_drop_frame (GST_VIDEO_DECODER (c2vdec), old_frame);
+    GST_LOG_OBJECT (c2vdec, "Released oldest frame index: %u",
+        old_frame->system_frame_number);
+    gst_video_codec_frame_unref (old_frame);
+
+    old_frame = gst_video_decoder_get_oldest_frame (GST_VIDEO_DECODER (c2vdec));
+  }
+  gst_video_codec_frame_unref (old_frame);
+
+  // push signaled frame downstream
+  GST_TRACE_OBJECT (c2vdec, "Decoded %" GST_PTR_FORMAT, frame->output_buffer);
+  ret = gst_video_decoder_finish_frame (GST_VIDEO_DECODER (c2vdec), frame);
+
+  if (ret != GST_FLOW_OK) {
+    GST_LOG_OBJECT (c2vdec, "Failed to finish fence signaled frame!");
+    return;
+  }
+}
+
+void
+gst_c2_vdec_task_wait_fence (gpointer user_data)
+{
+  g_return_if_fail (user_data != NULL);
+
+  GstC2VDecoder *c2vdec = GST_C2_VDEC (user_data);
+  GstBuffer *buffer = NULL;
+  GstVideoCodecFrame *frame = NULL;
+  gboolean signaled = FALSE;
+  guint64 index = 0;
+
+  if (c2vdec->fence_buffers == NULL) {
+    GST_ERROR_OBJECT (c2vdec, "Unavailable buffer queue, stop task");
+    gst_task_stop (c2vdec->task_wait_fence);
+    return;
+  }
+
+  while ((buffer = g_async_queue_try_pop (c2vdec->fence_buffers))) {
+    index = GST_BUFFER_OFFSET (buffer);
+    frame = gst_video_decoder_get_frame (GST_VIDEO_DECODER (c2vdec), index);
+    if (frame == NULL) {
+      GST_ERROR_OBJECT (c2vdec, "Failed to get decoder frame with index %"
+          G_GUINT64_FORMAT, index);
+      continue;
+    }
+    frame->output_buffer = buffer;
+
+    GST_LOG_OBJECT (c2vdec, "Waiting fence, buffer %" GST_PTR_FORMAT, buffer);
+
+    signaled = gst_c2_engine_wait_buffer_fence (c2vdec->engine, buffer,
+        GST_C2_VDEC_FENCE_WAIT_TIMEOUT_MS);
+
+    if (signaled == TRUE) {
+      GST_LOG_OBJECT (c2vdec, "Done waiting fence, buffer %" GST_PTR_FORMAT,
+        buffer);
+      gst_c2_vdec_buffer_fence_available (c2vdec, frame);
+    } else {
+      gst_video_decoder_drop_frame (GST_VIDEO_DECODER (c2vdec), frame);
+      GST_LOG_OBJECT (c2vdec, "Dropped non-signal frame index: %lu", index);
+    }
+    gst_video_codec_frame_unref (frame);
+  }
+
+  // no fence buffers to wait
+  if (gst_task_get_state (c2vdec->task_wait_fence) == GST_TASK_STARTED)
+    gst_task_pause (c2vdec->task_wait_fence);
+
+  return;
+}
+
+static void
 gst_c2_vdec_buffer_available (GstBuffer * buffer, gpointer userdata)
 {
   GstC2VDecoder *c2vdec = GST_C2_VDEC (userdata);
@@ -281,11 +365,14 @@ gst_c2_vdec_buffer_available (GstBuffer * buffer, gpointer userdata)
   GstFlowReturn ret = GST_FLOW_OK;
   guint64 index = 0;
 
-  // Wait output fence before consuming decoded buffer.
-  if (c2vdec->slice && !gst_c2_engine_wait_buffer_fence (c2vdec->engine, buffer,
-          GST_C2_VDEC_FENCE_WAIT_TIMEOUT_MS)) {
-    GST_WARNING_OBJECT (c2vdec, "Fence wait failed on output buffer %"
-        GST_PTR_FORMAT, buffer);
+  // Push to async queue to wait fence signal
+  if ((c2vdec->slice == TRUE) && (c2vdec->task_wait_fence != NULL)) {
+    g_async_queue_push (c2vdec->fence_buffers, buffer);
+
+    if (gst_task_get_state (c2vdec->task_wait_fence) != GST_TASK_STARTED)
+      gst_task_start (c2vdec->task_wait_fence);
+
+    return;
   }
 
  if (!GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_MARKER)) {
@@ -418,6 +505,12 @@ gst_c2_vdec_stop (GstVideoDecoder * decoder)
     return FALSE;
   }
 
+  if (c2vdec->task_wait_fence != NULL) {
+    gst_task_stop (c2vdec->task_wait_fence);
+    gst_task_join (c2vdec->task_wait_fence);
+    GST_INFO_OBJECT (c2vdec, "Joined task %p", c2vdec->task_wait_fence);
+  }
+
   GST_DEBUG_OBJECT (c2vdec, "Engine stopped");
   return TRUE;
 }
@@ -456,6 +549,21 @@ gst_c2_vdec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
   gboolean success = FALSE;
 
   GST_DEBUG_OBJECT (c2vdec, "Setting new caps %" GST_PTR_FORMAT, state->caps);
+
+  // Check input caps and enable target feature automatically
+  structure = gst_caps_get_structure (state->caps, 0);
+
+  string = gst_structure_get_string (structure, "alignment");
+  if (string && g_str_equal (string, "nal"))
+    c2vdec->alignment = GST_C2_ALIGNMENT_NAL;
+  else if (string && g_str_equal (string, "au"))
+    c2vdec->alignment = GST_C2_ALIGNMENT_AU;
+
+  // enable slice decoding, nal is limited with start code
+  string = gst_structure_get_string (structure, "stream-format");
+  if (string && (c2vdec->alignment == GST_C2_ALIGNMENT_NAL) &&
+      g_str_equal (string, "byte-stream"))
+    c2vdec->slice = TRUE;
 
   caps = gst_pad_get_allowed_caps (GST_VIDEO_DECODER_SRC_PAD (c2vdec));
 
@@ -573,6 +681,12 @@ gst_c2_vdec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
     pool_type = GST_C2_POOL_TYPE_DEFAULT_GRAPHIC;
   } else if (c2vdec->slice) {
     name = g_strconcat(name, ".low_latency", NULL);
+    c2vdec->fence_buffers = (c2vdec->fence_buffers == NULL)?
+        g_async_queue_new (): c2vdec->fence_buffers;
+    c2vdec->task_wait_fence = (c2vdec->task_wait_fence == NULL)?
+        gst_task_new (gst_c2_vdec_task_wait_fence, c2vdec, NULL):
+        c2vdec->task_wait_fence;
+    gst_task_set_lock (c2vdec->task_wait_fence, &c2vdec->fence_task_lock);
   }
 
   if ((c2vdec->name != NULL) && !g_str_equal (c2vdec->name, name)) {
@@ -621,6 +735,9 @@ gst_c2_vdec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
   }
 
   item.userdata = gst_video_codec_frame_get_user_data (frame);
+
+  item.alignment = (c2vdec->alignment == GST_C2_ALIGNMENT_NAL)?
+    GST_C2_ALIGNMENT_NAL: GST_C2_ALIGNMENT_AU;
 
   // This mutex was locked in the base class before call this function
   // Needs to be unlocked in case we reach the maximum number of pending frames.
@@ -716,6 +833,14 @@ gst_c2_vdec_finalize (GObject * object)
 
   gst_buffer_list_unref (c2vdec->incomplete_buffers);
 
+  if (c2vdec->task_wait_fence != NULL)
+    gst_object_unref (c2vdec->task_wait_fence);
+
+  if (c2vdec->fence_buffers != NULL)
+    g_async_queue_unref (c2vdec->fence_buffers);
+
+  g_rec_mutex_clear (&c2vdec->fence_task_lock);
+
   G_OBJECT_CLASS (parent_class)->finalize (G_OBJECT (c2vdec));
 }
 
@@ -767,6 +892,11 @@ gst_c2_vdec_init (GstC2VDecoder *c2vdec)
   c2vdec->outstate = NULL;
 
   c2vdec->incomplete_buffers = gst_buffer_list_new ();
+  c2vdec->task_wait_fence = NULL;
+  g_rec_mutex_init (&c2vdec->fence_task_lock);
+  c2vdec->fence_buffers = NULL;
+
+  c2vdec->alignment = GST_C2_ALIGNMENT_AU;
 
   GST_DEBUG_CATEGORY_INIT (gst_c2_vdec_debug_category, "qtic2vdec", 0,
       "QTI c2vdec decoder");

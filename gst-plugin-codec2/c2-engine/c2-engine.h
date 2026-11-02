@@ -45,6 +45,11 @@ typedef enum {
   GST_C2_POOL_TYPE_GRAPHIC_NON_CONTIGUOUS,
 } GstC2PoolType;
 
+typedef enum {
+  GST_C2_ALIGNMENT_AU,
+  GST_C2_ALIGNMENT_NAL,
+} GStC2Alignment;
+
 struct _GstC2QueueItem {
   /// Input buffer to be queued
   GstBuffer         *buffer;
@@ -56,6 +61,8 @@ struct _GstC2QueueItem {
   GstC2UserdataType userdatatype;
   /// Number of subframes in one buffer
   guint32           n_subframes;
+  /// Process unit(AU or NAL)
+  GStC2Alignment    alignment;
 };
 
 struct _GstC2Callbacks {
