@@ -1526,7 +1526,7 @@ create_stream (GstAppContext *appctx, GstStreamInfo type, gint w, gint h)
     if (stream->qmmf_pad)
       /* set extra buffer for camera stream to match queue size */
       g_object_set (G_OBJECT (stream->qmmf_pad), "extra-buffers",
-          (guint) appctx->queue_size, NULL);
+          (gint) appctx->queue_size, NULL);
       g_object_set (G_OBJECT (stream->qmmf_pad), "attach-cam-meta", TRUE, NULL);
     ret = create_appsink_stream (appctx, stream, qtiqmmfsrc);
   }
