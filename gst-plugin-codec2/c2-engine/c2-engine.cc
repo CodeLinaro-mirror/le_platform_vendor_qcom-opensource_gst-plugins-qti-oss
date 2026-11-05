@@ -460,6 +460,26 @@ gst_c2_engine_set_parameter (GstC2Engine * engine, guint type, gpointer payload)
   C2Module *c2module = engine->c2module;
 
   try {
+    if (type == GST_C2_PARAM_XTRAPARAMS) {
+      // Each structure is named after a parameter and its fields hold the values to set.
+      const GValue *array = reinterpret_cast<const GValue *>(payload);
+      gboolean success = TRUE;
+
+      for (guint idx = 0; idx < gst_value_array_get_size (array); idx++) {
+        const GValue *item = gst_value_array_get_value (array, idx);
+        const GstStructure *structure =
+            reinterpret_cast<const GstStructure *>(g_value_get_boxed (item));
+        const gchar *name = gst_structure_get_name (structure);
+
+        if (c2module->UpdateParam (name, GstC2Utils::StructureToMap (structure)) != C2_OK) {
+          GST_ERROR ("Failed to update parameter '%s'!", name);
+          success = FALSE;
+        }
+      }
+
+      return success;
+    }
+
     std::unique_ptr<C2Param> c2param;
     GstC2Utils::UnpackPayload(type, payload, c2param);
 

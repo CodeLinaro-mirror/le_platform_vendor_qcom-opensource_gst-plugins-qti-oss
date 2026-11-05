@@ -11,6 +11,8 @@
 #include <vector>
 #include <sstream>
 #include <cstring>
+#include <any>
+#include <utility>
 
 #include <gst/gst.h>
 #include <gst/video/video.h>
@@ -95,6 +97,17 @@ class GstC2Utils {
    **/
   static bool PackPayload(uint32_t type, std::unique_ptr<C2Param>& c2param,
                           void* payload);
+
+  /** StructureToMap
+   * @structure: Structure whose fields will be converted.
+   *
+   * Converts every field of a GstStructure into a name/value entry, decoding
+   * each GValue into its native C++ representation held by a std::any object.
+   *
+   * return: The field names mapped to their decoded values.
+   **/
+  static std::map<std::string, std::any> StructureToMap(
+      const GstStructure* structure);
 
   /** ImportHandleInfo
    * @buffer: Pointer to GStreamer buffer.

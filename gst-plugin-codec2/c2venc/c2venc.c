@@ -106,6 +106,7 @@ enum
   PROP_CHROMA_QP_OFFSET,
   PROP_ENCODING_MODE,
   PROP_CAC,
+  PROP_XTRAPARAMS,
 };
 
 static GstStaticPadTemplate gst_c2_venc_sink_pad_template =
@@ -1020,6 +1021,14 @@ gst_c2_venc_setup_parameters (GstC2VEncoder * c2venc,
       GST_ERROR_OBJECT (c2venc, "Failed to set content adaptive coding!");
       return FALSE;
     }
+  }
+
+  // Apply the parameters set by name last, so that they take precedence over
+  // the values derived from the properties and negotiated caps.
+  if (gst_value_array_get_size (&c2venc->xtraparams) > 0) {
+    if (!gst_c2_engine_set_parameter (c2venc->engine,
+            GST_C2_PARAM_XTRAPARAMS, &c2venc->xtraparams))
+      GST_WARNING_OBJECT (c2venc, "Some extra parameters could not be set!");
   }
 
   return TRUE;
@@ -2166,6 +2175,9 @@ gst_c2_venc_set_property (GObject * object, guint prop_id,
     case PROP_CAC:
       c2venc->cac = g_value_get_enum (value);
       break;
+    case PROP_XTRAPARAMS:
+      g_value_copy (value, &c2venc->xtraparams);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -2355,6 +2367,9 @@ gst_c2_venc_get_property (GObject * object, guint prop_id,
     case PROP_CAC:
       g_value_set_enum (value, c2venc->cac);
       break;
+    case PROP_XTRAPARAMS:
+      g_value_copy (&c2venc->xtraparams, value);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -2381,6 +2396,8 @@ gst_c2_venc_finalize (GObject * object)
     gst_c2_engine_free (c2venc->engine);
 
   g_free (c2venc->name);
+
+  g_value_unset (&c2venc->xtraparams);
 
   gst_buffer_list_unref (c2venc->incomplete_buffers);
 
@@ -2627,6 +2644,17 @@ gst_c2_venc_class_init (GstC2VEncoderClass * klass)
           "at a lower bit rate (VBR limited).", GST_TYPE_C2_CAC, DEFAULT_PROP_CAC,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_READY));
 
+  g_object_class_install_property (gobject, PROP_XTRAPARAMS,
+      gst_param_spec_array ("extra-params", "Extra Parameters",
+          "Set arbitrary Codec2 parameters by name, as an array of GstStructure "
+          "in which each structure is named after a parameter and its fields "
+          "hold the values to set, e.g. '<(GstStructure)\"vendor.qti-ext-enc-"
+          "low-latency,enable=(int)1,value=(int)1\", ...>'. The available "
+          "names can be discovered from the component's supported parameters.",
+          g_param_spec_boxed ("param", "Parameter", "Named Codec2 parameter",
+              GST_TYPE_STRUCTURE, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS),
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_READY));
+
   g_signal_new_class_handler ("trigger-iframe", G_TYPE_FROM_CLASS (klass),
       G_SIGNAL_RUN_LAST | G_SIGNAL_ACTION, G_CALLBACK (gst_c2_venc_trigger_iframe),
       NULL, NULL, NULL, G_TYPE_BOOLEAN, 0);
@@ -2736,6 +2764,8 @@ gst_c2_venc_init (GstC2VEncoder * c2venc)
   c2venc->hdr_mode = DEFAULT_PROP_HDR_MODE;
   c2venc->encoding_mode = DEFAULT_PROP_ENCODING_MODE;
   c2venc->cac = DEFAULT_PROP_CAC;
+
+  g_value_init (&c2venc->xtraparams, GST_TYPE_ARRAY);
 
   GST_DEBUG_CATEGORY_INIT (c2_venc_debug, "qtic2venc", 0,
       "QTI c2venc encoder");
