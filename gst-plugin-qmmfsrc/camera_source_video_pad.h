@@ -117,7 +117,7 @@ struct _GstQmmfSrcVideoPad {
   /// Crop region.
   GstVideoRectangle    crop;
   /// Additional buffers that are going to be allocated.
-  guint               xtrabufs;
+  gint               xtrabufs;
 
   /// QMMF Recorder track buffers duration, calculated from framerate.
   GstClockTime        duration;
