@@ -739,9 +739,7 @@ create_pipe (GstAppContext * appctx, GstAppOptions * options)
 
   // Set the properties of pad_filter for negotiation with qtivcomposer
   filtercaps = gst_caps_new_simple ("video/x-raw",
-      "format", G_TYPE_STRING, "BGRA",
-      "width", G_TYPE_INT, 640,
-      "height", G_TYPE_INT, 360, NULL);
+      "format", G_TYPE_STRING, "RGBA", NULL);
 
   for (gint i = 0; i < GST_PIPELINE_CNT; i++) {
     if (i == GST_SEGMENTATION) {
@@ -754,8 +752,7 @@ create_pipe (GstAppContext * appctx, GstAppOptions * options)
 
   // Use specific detection filter settings for segmentation
   filtercaps = gst_caps_new_simple ("video/x-raw",
-      "width", G_TYPE_INT, 256,
-      "height", G_TYPE_INT, 144, NULL);
+    "format", G_TYPE_STRING, "RGBA", NULL);
 
   g_object_set (G_OBJECT (detection_filter[GST_SEGMENTATION]),
       "caps", filtercaps, NULL);

@@ -231,7 +231,7 @@ set_ml_params (GstElement * qtimlelement, GstElement * qtimlpostprocess,
 
   // Set the properties of pad_filter for negotiation with qtivcomposer
   pad_filter = gst_caps_new_simple ("video/x-raw",
-      "format", G_TYPE_STRING, "BGRA",
+      "format", G_TYPE_STRING, "RGBA",
       "width", G_TYPE_INT, DEFAULT_FILTER_WIDTH,
       "height", G_TYPE_INT, DEFAULT_FILTER_HEIGHT, NULL);
   g_object_set (G_OBJECT (detection_filter), "caps", pad_filter, NULL);
