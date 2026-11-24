@@ -33,6 +33,7 @@
  */
 
 #include <errno.h>
+#include <cutils/uevent.h>
 
 #include <dlfcn.h>
 #include <glib-unix.h>

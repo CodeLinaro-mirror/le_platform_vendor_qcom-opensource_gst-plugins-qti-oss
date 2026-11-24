@@ -1312,7 +1312,7 @@ get_gpio_handle ()
  * Called when the expiry of the
  * timer fired upon every gpio event
  **/
-static gpointer
+static void
 timer_handler (union sigval sv)
 {
   GstAppContext *appctx = GST_APP_CONTEXT_CAST (sv.sival_ptr);
@@ -1326,7 +1326,6 @@ timer_handler (union sigval sv)
   g_async_queue_push (appctx->messages_main, gst_structure_new (STDIN_MESSAGE,
           "input", G_TYPE_STRING, GPIO_EVENT, NULL));
   gst_event_unref(cam_plug_event);
-  return NULL;
 }
 
 /**
