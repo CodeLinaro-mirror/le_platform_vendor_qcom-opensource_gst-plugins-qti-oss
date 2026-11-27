@@ -7,6 +7,7 @@
 #include <cstring>
 #include <algorithm>
 
+#include <errno.h>
 #include <signal.h>
 
 #include <glib-unix.h>
@@ -47,6 +48,18 @@ namespace camera = qmmf;
   g_string_append_printf (string, " %.*s Plugin Signals %.*s\n", \
       31, EQUAL_LINE, 32, EQUAL_LINE);
 
+#define APPEND_SCHEDULABLE_PROPERTIES_SECTION(string) \
+  g_string_append_printf (string, " %.*s Dynamic Properties %.*s\n", \
+      29, EQUAL_LINE, 30, EQUAL_LINE);
+
+#define APPEND_SCHEDULABLE_SIGNALS_SECTION(string) \
+  g_string_append_printf (string, " %.*s Single Signals %.*s\n", \
+      32, EQUAL_LINE, 31, EQUAL_LINE);
+
+#define APPEND_PAIR_SIGNALS_SECTION(string) \
+  g_string_append_printf (string, " %.*s Pair Signals %.*s\n", \
+      33, EQUAL_LINE, 32, EQUAL_LINE);
+
 #define APPEND_OTHER_OPTS_SECTION(string) \
   g_string_append_printf (string, " %.*s Other %.*s\n", \
       36, EQUAL_LINE, 36, EQUAL_LINE);
@@ -66,8 +79,15 @@ namespace camera = qmmf;
 #define CAPTURE_META_OPTION            "5"
 
 #define PLUGIN_MODE_OPTION             "p"
+#define SCHEDULE_OPTION                "s"
 #define QUIT_OPTION                    "q"
 #define MENU_BACK_OPTION               "b"
+
+// Lead over the last observed frame, so the suggested example frame is still in
+// the future once the user has finished typing (~10s at 30fps).
+#define SCHEDULE_EXAMPLE_LEAD          300
+// Gap in the ltr pair example, small enough to stay inside one GOP.
+#define SCHEDULE_LTR_PAIR_EXAMPLE_GAP  3
 
 #define GST_CAMERA_PIPELINE "qtiqmmfsrc name=camera " \
     "camera.video_0 ! video/x-raw(memory:GBM),format=NV12,width=1280,height=720,framerate=30/1 ! " \
@@ -113,6 +133,43 @@ typedef enum {
   DYNAMIC_CAPTURE_WITH_META_OPTION
 } GstCaptureModeOption;
 
+typedef enum {
+  SCHEDULE_VALUE_MANUAL_OPTION = 1,
+  SCHEDULE_VALUE_BIN_FILE_OPTION
+} GstScheduleValueSourceOption;
+
+typedef struct {
+  // Target frame number.
+  guint64  target_frame;
+  // TRUE for a signal emission, FALSE for a property set.
+  gboolean is_signal;
+  // TRUE when value holds a payload: always TRUE for a property set, TRUE
+  // for a signal only if it takes a scalar argument.
+  gboolean has_value;
+  // Property or signal name on the target element.
+  gchar   *name;
+  // Argument/value to apply; only meaningful when has_value is TRUE.
+  GValue   value;
+} GstScheduledAction;
+
+typedef struct {
+  // Serializes access to the fields below between the streaming thread
+  // (frame_scheduler_probe_cb()) and the console/menu thread.
+  GMutex      lock;
+  // Frame number of the last marked IDR frame.
+  guint64     last_mark_idr_frame;
+  // Frame number of the most recently observed buffer on the sink pad.
+  guint64     last_seen_offset;
+  // TRUE once at least one buffer with a valid GST_BUFFER_OFFSET has been
+  // observed, i.e. last_seen_offset/last_mark_idr_frame are meaningful.
+  gboolean    offset_valid;
+  // Queue of pending GstScheduledAction*, sorted by ascending target_frame.
+  GList      *pending;
+  // Non-owning back-pointer; the scheduler lives in the element's qdata, so
+  // taking a reference here would create a cycle.
+  GstElement *element;
+} GstFrameScheduler;
+
 typedef struct _GstAppContext GstAppContext;
 
 struct _GstAppContext
@@ -126,6 +183,8 @@ struct _GstAppContext
   // Asynchronous queue thread communication.
   GAsyncQueue *messages;
 };
+
+typedef gboolean (*GstSignalFilterFunc) (const GSignalQuery * query);
 
 // Command line option variables
 static gboolean eos_on_shutdown = TRUE;
@@ -385,6 +444,602 @@ select_element_from_pipeline (GstAppContext * appctx,
 exit:
   g_free (input);
   return element;
+}
+
+static void
+gst_scheduled_action_free (GstScheduledAction * action)
+{
+  g_free (action->name);
+  if (action->has_value)
+    g_value_unset (&action->value);
+  g_free (action);
+}
+
+static void
+frame_scheduler_free (GstFrameScheduler * sched)
+{
+  g_list_free_full (sched->pending, (GDestroyNotify) gst_scheduled_action_free);
+  g_mutex_clear (&sched->lock);
+  g_free (sched);
+}
+
+static void
+apply_scheduled_action (GstElement * element, GstScheduledAction * action)
+{
+  if (action->is_signal) {
+    guint signal_id = g_signal_lookup (action->name,
+        G_OBJECT_TYPE (element));
+    GSignalQuery query = {};
+    GValue arguments[2] = { G_VALUE_INIT, G_VALUE_INIT };
+    GValue return_value = G_VALUE_INIT;
+    guint n_arguments = 1;
+
+    if (signal_id == 0) {
+      g_printerr ("\n[frame-scheduler feedback] Frame %" G_GUINT64_FORMAT
+          ": signal '%s' no longer exists on element, skipping\n\n",
+          action->target_frame, action->name);
+      return;
+    }
+
+    g_signal_query (signal_id, &query);
+
+    g_value_init (&arguments[0], GST_TYPE_ELEMENT);
+    g_value_set_object (&arguments[0], element);
+
+    if (action->has_value) {
+      g_value_init (&arguments[1], G_VALUE_TYPE (&action->value));
+      g_value_copy (&action->value, &arguments[1]);
+      n_arguments = 2;
+    }
+
+    if (query.return_type != G_TYPE_NONE)
+      g_value_init (&return_value, query.return_type);
+
+    g_signal_emitv (arguments, signal_id, 0,
+        query.return_type != G_TYPE_NONE ? &return_value : NULL);
+
+    if (query.return_type != G_TYPE_NONE) {
+      gchar *status = gst_value_serialize (&return_value);
+
+      g_print ("\n[frame-scheduler feedback] Frame %" G_GUINT64_FORMAT
+          ": emitted signal '%s', return=%s\n\n", action->target_frame,
+          action->name, status);
+
+      g_free (status);
+      g_value_unset (&return_value);
+    } else {
+      g_print ("\n[frame-scheduler feedback] Frame %" G_GUINT64_FORMAT
+          ": emitted signal '%s'\n\n", action->target_frame, action->name);
+    }
+
+    g_value_unset (&arguments[0]);
+    if (n_arguments == 2)
+      g_value_unset (&arguments[1]);
+  } else {
+    g_object_set_property (G_OBJECT (element), action->name, &action->value);
+
+    g_print ("\n[frame-scheduler feedback] Frame %" G_GUINT64_FORMAT
+        ": applied property '%s'\n\n", action->target_frame, action->name);
+  }
+}
+
+static gboolean
+action_restarts_gop (const GstScheduledAction * action)
+{
+  if (action->is_signal)
+    return g_strcmp0 (action->name, "trigger-iframe") == 0;
+
+  return g_strcmp0 (action->name, "idr-interval") == 0;
+}
+
+static GstPadProbeReturn
+frame_scheduler_probe_cb (GstPad * pad, GstPadProbeInfo * info,
+    gpointer userdata)
+{
+  GstFrameScheduler *sched = (GstFrameScheduler *) userdata;
+  GstBuffer *buffer = GST_PAD_PROBE_INFO_BUFFER (info);
+  guint64 cur = GST_BUFFER_OFFSET (buffer);
+  GList *due = NULL, *stale = NULL, *walk = NULL;
+
+  if (cur == GST_BUFFER_OFFSET_NONE) {
+    GST_WARNING_OBJECT (pad, "Upstream did not provide a frame sequence "
+        "number (GST_BUFFER_OFFSET_NONE), skipping scheduling check for "
+        "this buffer");
+    return GST_PAD_PROBE_OK;
+  }
+
+  // Phase 1: only detach what is due. Applying an action may block inside
+  // the encoder, which must not happen while holding the lock.
+  g_mutex_lock (&sched->lock);
+
+  // A frame number below the last one observed means upstream restarted its
+  // numbering, so everything still queued refers to the previous run.
+  if (sched->offset_valid && cur < sched->last_seen_offset) {
+    stale = sched->pending;
+    sched->pending = NULL;
+    sched->last_mark_idr_frame = 0;
+  }
+
+  sched->offset_valid = TRUE;
+  sched->last_seen_offset = cur;
+
+  while (sched->pending != NULL) {
+    GstScheduledAction *action = (GstScheduledAction *) sched->pending->data;
+
+    if (action->target_frame > cur)
+      break;
+
+    if (action->target_frame == cur && action_restarts_gop (action))
+      sched->last_mark_idr_frame = cur;
+
+    due = g_list_prepend (due, action);
+    sched->pending = g_list_delete_link (sched->pending, sched->pending);
+  }
+
+  g_mutex_unlock (&sched->lock);
+
+  if (stale != NULL) {
+    g_printerr ("\n\n[frame-scheduler] WARNING: Frame numbering restarted "
+        "at %" G_GUINT64_FORMAT ", discarding %u pending action(s) from the "
+        "previous run\n", cur, g_list_length (stale));
+
+    g_list_free_full (stale, (GDestroyNotify) gst_scheduled_action_free);
+  }
+
+  // Phase 2: apply outside the lock. last_seen_offset was already advanced
+  // to cur, so nothing can be queued at or before cur and then missed.
+  due = g_list_reverse (due);
+
+  for (walk = due; walk != NULL; walk = walk->next) {
+    GstScheduledAction *action = (GstScheduledAction *) walk->data;
+
+    // Offsets are not guaranteed to be contiguous (e.g. dropped frames), so
+    // a target_frame can be skipped over instead of ever matching cur.
+    if (action->target_frame < cur) {
+      g_printerr ("\n\n[frame-scheduler] WARNING: Frame %" G_GUINT64_FORMAT
+          " already passed (current frame = %" G_GUINT64_FORMAT "), "
+          "skipping %s '%s', value unchanged\n", action->target_frame, cur,
+          action->is_signal ? "signal" : "property", action->name);
+      continue;
+    }
+
+    apply_scheduled_action (sched->element, action);
+  }
+
+  g_list_free_full (due, (GDestroyNotify) gst_scheduled_action_free);
+
+  return GST_PAD_PROBE_OK;
+}
+
+static GstFrameScheduler *
+ensure_frame_scheduler (GstElement * element)
+{
+  GstFrameScheduler *sched = (GstFrameScheduler *)
+      g_object_get_data (G_OBJECT (element), "frame-scheduler");
+  GstPad *sinkpad = NULL;
+
+  if (sched != NULL)
+    return sched;
+
+  sched = g_new0 (GstFrameScheduler, 1);
+  g_mutex_init (&sched->lock);
+  sched->last_mark_idr_frame = 0;
+  sched->last_seen_offset = 0;
+  sched->offset_valid = FALSE;
+  sched->pending = NULL;
+  sched->element = element;
+
+  sinkpad = gst_element_get_static_pad (element, "sink");
+  if (sinkpad == NULL) {
+    g_printerr ("ERROR: Element '%s' has no sink pad, cannot install "
+        "frame scheduler probe!\n", GST_ELEMENT_NAME (element));
+    g_mutex_clear (&sched->lock);
+    g_free (sched);
+    return NULL;
+  }
+
+  gst_pad_add_probe (sinkpad, GST_PAD_PROBE_TYPE_BUFFER,
+      frame_scheduler_probe_cb, sched, NULL);
+
+  gst_object_unref (sinkpad);
+
+  g_object_set_data_full (G_OBJECT (element), "frame-scheduler", sched,
+      (GDestroyNotify) frame_scheduler_free);
+
+  return sched;
+}
+
+static gboolean
+frame_scheduler_add (GstFrameScheduler * sched, guint64 target_frame,
+    gboolean is_signal, const gchar * name, const GValue * value)
+{
+  GstScheduledAction *action = NULL;
+  GList *cur = NULL, *prev = NULL;
+
+  g_mutex_lock (&sched->lock);
+
+  if (!sched->offset_valid) {
+    g_mutex_unlock (&sched->lock);
+    g_printerr ("ERROR: Current pipeline upstream does not provide frame "
+        "sequence numbers (GST_BUFFER_OFFSET_NONE); frame-scheduled "
+        "actions are not available.\n");
+    return FALSE;
+  }
+
+  if (target_frame <= sched->last_seen_offset) {
+    guint64 last_seen = sched->last_seen_offset;
+    g_mutex_unlock (&sched->lock);
+    g_printerr ("\nWARNING: Target frame %" G_GUINT64_FORMAT " has already "
+        "passed (current frame = %" G_GUINT64_FORMAT "), refusing to "
+        "schedule.\n\n", target_frame, last_seen);
+    return FALSE;
+  }
+
+  action = g_new0 (GstScheduledAction, 1);
+  action->target_frame = target_frame;
+  action->is_signal = is_signal;
+  action->name = g_strdup (name);
+  action->has_value = (value != NULL);
+  if (action->has_value) {
+    g_value_init (&action->value, G_VALUE_TYPE (value));
+    g_value_copy (value, &action->value);
+  }
+
+  // Insert in ascending target_frame order.
+  for (cur = sched->pending; cur != NULL; cur = cur->next) {
+    GstScheduledAction *other = (GstScheduledAction *) cur->data;
+    if (other->target_frame > target_frame)
+      break;
+    prev = cur;
+  }
+
+  if (prev == NULL)
+    sched->pending = g_list_prepend (sched->pending, action);
+  else
+    sched->pending = g_list_insert_before (sched->pending, cur, action);
+
+  g_mutex_unlock (&sched->lock);
+
+  g_print ("Scheduled %s '%s' to fire at frame %" G_GUINT64_FORMAT "\n",
+      is_signal ? "signal" : "property", name, target_frame);
+
+  return TRUE;
+}
+
+static gboolean
+frame_scheduler_remove (GstFrameScheduler * sched, guint64 target_frame,
+    gboolean is_signal, const gchar * name)
+{
+  GList *cur = NULL;
+  gboolean removed = FALSE;
+
+  g_mutex_lock (&sched->lock);
+
+  for (cur = sched->pending; cur != NULL; cur = cur->next) {
+    GstScheduledAction *action = (GstScheduledAction *) cur->data;
+
+    if (action->target_frame == target_frame &&
+        action->is_signal == is_signal &&
+        g_strcmp0 (action->name, name) == 0) {
+      sched->pending = g_list_delete_link (sched->pending, cur);
+      gst_scheduled_action_free (action);
+      removed = TRUE;
+      break;
+    }
+  }
+
+  g_mutex_unlock (&sched->lock);
+
+  return removed;
+}
+
+static gboolean
+frame_scheduler_add_pair (GstFrameScheduler * sched,
+    guint64 frame1, const gchar * name1, const GValue * value1,
+    guint64 frame2, const gchar * name2, const GValue * value2)
+{
+  if (!frame_scheduler_add (sched, frame1, TRUE, name1, value1))
+    return FALSE;
+
+  if (!frame_scheduler_add (sched, frame2, TRUE, name2, value2)) {
+    g_printerr ("Rolling back '%s' since '%s' could not be scheduled.\n",
+        name1, name2);
+    frame_scheduler_remove (sched, frame1, TRUE, name1);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+static gboolean
+frame_scheduler_get_last_seen (GstFrameScheduler * sched, guint64 * out)
+{
+  gboolean valid;
+
+  g_mutex_lock (&sched->lock);
+  valid = sched->offset_valid;
+  if (valid)
+    *out = sched->last_seen_offset;
+  g_mutex_unlock (&sched->lock);
+
+  return valid;
+}
+
+static guint64
+print_current_frame_hint (GstFrameScheduler * sched)
+{
+  guint64 cur = 0;
+
+  if (!frame_scheduler_get_last_seen (sched, &cur)) {
+    g_print ("Current frame: unknown (no frame sequence number observed yet, "
+        "is the pipeline PLAYING?)\n");
+    return SCHEDULE_EXAMPLE_LEAD;
+  }
+
+  g_print ("Current frame: %" G_GUINT64_FORMAT " and increasing -- the target "
+      "frame must be well above it\n", cur);
+
+  return cur + SCHEDULE_EXAMPLE_LEAD;
+}
+
+// Parses an unsigned value in [0, max]. Rejects leading signs, which
+// g_ascii_strtoull() would otherwise wrap modulo 2^64.
+static gboolean
+parse_strict_uint (const gchar * str, guint64 max, guint64 * out)
+{
+  gchar *endptr = NULL;
+  guint64 val;
+
+  while (g_ascii_isspace (*str))
+    str++;
+
+  if (*str == '-' || *str == '+')
+    return FALSE;
+
+  errno = 0;
+  val = g_ascii_strtoull (str, &endptr, 0);
+
+  if (*endptr != '\0' || str == endptr || errno == ERANGE || val > max)
+    return FALSE;
+
+  *out = val;
+  return TRUE;
+}
+
+static gboolean
+prompt_array_value_source (GAsyncQueue * messages, gboolean * use_bin_file)
+{
+  gchar *source = NULL;
+  gboolean active;
+
+  g_print ("Value source - (%d) Direct input  (%d) Bin file path "
+      "(default: direct input): ", SCHEDULE_VALUE_MANUAL_OPTION,
+      SCHEDULE_VALUE_BIN_FILE_OPTION);
+
+  active = wait_stdin_message (messages, &source);
+  if (active)
+    *use_bin_file = (g_ascii_strtoll (source, NULL, 0) ==
+        SCHEDULE_VALUE_BIN_FILE_OPTION);
+
+  g_free (source);
+  return active;
+}
+
+static gboolean
+build_array_gvalue_from_bin (GParamSpec * pspec, const gchar * bin_path,
+    GValue * out_value, GError ** error)
+{
+  GstParamSpecArray *parray = GST_PARAM_SPEC_ARRAY_LIST (pspec);
+  GParamSpec *element_spec = parray->element_spec;
+  GType element_type = G_PARAM_SPEC_VALUE_TYPE (element_spec);
+  gchar *data = NULL;
+  gsize len = 0, elem_size = 0, count = 0, idx = 0;
+
+  if (element_type == GST_TYPE_ARRAY) {
+    g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+        "Property '%s' has nested array elements, bin file input is not "
+        "supported for nested arrays", pspec->name);
+    return FALSE;
+  }
+
+  switch (element_type) {
+    case G_TYPE_CHAR:
+    case G_TYPE_UCHAR:
+      elem_size = 1;
+      break;
+    case G_TYPE_INT:
+    case G_TYPE_UINT:
+    case G_TYPE_FLOAT:
+      elem_size = 4;
+      break;
+    case G_TYPE_INT64:
+    case G_TYPE_UINT64:
+    case G_TYPE_DOUBLE:
+      elem_size = 8;
+      break;
+    default:
+      g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+          "Property '%s' has unsupported element type '%s' for bin file "
+          "input", pspec->name, g_type_name (element_type));
+      return FALSE;
+  }
+
+  if (!g_file_get_contents (bin_path, &data, &len, error))
+    return FALSE;
+
+  if (len == 0) {
+    g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+        "Bin file '%s' is empty", bin_path);
+    g_free (data);
+    return FALSE;
+  }
+
+  if (len % elem_size != 0) {
+    g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+        "Bin file '%s' length (%" G_GSIZE_FORMAT " bytes) is not a "
+        "multiple of the element size (%" G_GSIZE_FORMAT " bytes) for "
+        "property '%s'", bin_path, len, elem_size, pspec->name);
+    g_free (data);
+    return FALSE;
+  }
+
+  count = len / elem_size;
+
+  g_value_init (out_value, GST_TYPE_ARRAY);
+
+  for (idx = 0; idx < count; idx++) {
+    GValue elem = G_VALUE_INIT;
+    const guint8 *p = (const guint8 *) data + idx * elem_size;
+
+    g_value_init (&elem, element_type);
+
+    switch (element_type) {
+      case G_TYPE_CHAR:
+        g_value_set_schar (&elem, *(const gint8 *) p);
+        break;
+      case G_TYPE_UCHAR:
+        g_value_set_uchar (&elem, *(const guint8 *) p);
+        break;
+      case G_TYPE_INT:
+        g_value_set_int (&elem, *(const gint32 *) p);
+        break;
+      case G_TYPE_UINT:
+        g_value_set_uint (&elem, *(const guint32 *) p);
+        break;
+      case G_TYPE_FLOAT:
+        g_value_set_float (&elem, *(const gfloat *) p);
+        break;
+      case G_TYPE_INT64:
+        g_value_set_int64 (&elem, *(const gint64 *) p);
+        break;
+      case G_TYPE_UINT64:
+        g_value_set_uint64 (&elem, *(const guint64 *) p);
+        break;
+      case G_TYPE_DOUBLE:
+        g_value_set_double (&elem, *(const gdouble *) p);
+        break;
+      default:
+        g_assert_not_reached ();
+    }
+
+    gst_value_array_append_and_take_value (out_value, &elem);
+  }
+
+  g_free (data);
+
+  return TRUE;
+}
+
+static gboolean
+validate_same_gop (GstElement * element, GstFrameScheduler * sched,
+    gint idr_interval, guint64 f1, guint64 f2, GError ** error)
+{
+  guint64 base = 0;
+  guint64 interval, gop1, gop2;
+
+  g_mutex_lock (&sched->lock);
+
+  if (!sched->offset_valid) {
+    g_mutex_unlock (&sched->lock);
+    g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+        "No frame sequence number has been observed yet (pipeline not "
+        "PLAYING?), cannot validate GOP membership");
+    return FALSE;
+  }
+
+  base = sched->last_mark_idr_frame;
+  g_mutex_unlock (&sched->lock);
+
+  if (f1 >= f2) {
+    g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+        "Frame %" G_GUINT64_FORMAT " must be strictly before frame %"
+        G_GUINT64_FORMAT, f1, f2);
+    return FALSE;
+  }
+
+  if (idr_interval == -1) {
+    // Only the very first frame is IDR, so the whole stream is one GOP.
+    return TRUE;
+  }
+
+  if (idr_interval == 0 || idr_interval == 1) {
+    g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+        "idr-interval is %d (every frame is an IDR/I frame), two distinct "
+        "frames can never be in the same GOP", idr_interval);
+    return FALSE;
+  }
+
+  if (idr_interval < -1) {
+    g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+        "idr-interval has an unexpected negative value (%d), cannot "
+        "compute GOP membership", idr_interval);
+    return FALSE;
+  }
+
+  if (idr_interval == G_MAXINT) {
+    GstPad *sinkpad = gst_element_get_static_pad (element, "sink");
+    GstCaps *caps = (sinkpad != NULL) ?
+        gst_pad_get_current_caps (sinkpad) : NULL;
+    GstStructure *structure = (caps != NULL) ?
+        gst_caps_get_structure (caps, 0) : NULL;
+    gint fps_n = 0, fps_d = 1;
+    gdouble framerate = 0.0;
+
+    if (sinkpad != NULL)
+      gst_object_unref (sinkpad);
+
+    if (structure == NULL ||
+        !gst_structure_get_fraction (structure, "framerate", &fps_n, &fps_d) ||
+        fps_n <= 0 || fps_d <= 0) {
+      if (caps != NULL)
+        gst_caps_unref (caps);
+      g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+          "idr-interval is the component default (0x%x) and the element's "
+          "sink pad has no negotiated framerate yet, cannot approximate "
+          "GOP periodicity", idr_interval);
+      return FALSE;
+    }
+
+    gst_util_fraction_to_double (fps_n, fps_d, &framerate);
+    gst_caps_unref (caps);
+
+    idr_interval = (gint) (framerate + 0.5);
+
+    if (idr_interval <= 1) {
+      g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+          "Negotiated framerate (%.2f fps) is too low to approximate the "
+          "component default GOP periodicity, cannot validate GOP "
+          "membership", framerate);
+      return FALSE;
+    }
+  }
+
+  if (f1 < base || f2 < base) {
+    g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+        "Target frame is before the scheduler's observed GOP origin "
+        "(base frame = %" G_GUINT64_FORMAT "), cannot compute GOP "
+        "membership", base);
+    return FALSE;
+  }
+
+  interval = (guint64) idr_interval;
+  gop1 = (f1 - base) / interval;
+  gop2 = (f2 - base) / interval;
+
+  if (gop1 != gop2) {
+    guint64 gop1_start = base + gop1 * interval;
+    guint64 gop2_start = base + gop2 * interval;
+
+    g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+        "Frames %" G_GUINT64_FORMAT " and %" G_GUINT64_FORMAT " fall in "
+        "different GOPs: [%" G_GUINT64_FORMAT ", %" G_GUINT64_FORMAT "] "
+        "vs [%" G_GUINT64_FORMAT ", %" G_GUINT64_FORMAT "]",
+        f1, f2, gop1_start, gop1_start + interval - 1,
+        gop2_start, gop2_start + interval - 1);
+    return FALSE;
+  }
+
+  return TRUE;
 }
 
 // Expand handle_interrupt_signal following gst-pipeline-app.
@@ -1989,7 +2644,7 @@ get_object_properties (GObject * object, GstState state, guint * index,
 
 static void
 get_object_signals (GObject * object, guint * index, GstStructure * signals,
-    GString * options)
+    GString * options, GstSignalFilterFunc filter)
 {
   GType type;
 
@@ -2013,7 +2668,8 @@ get_object_signals (GObject * object, guint * index, GstStructure * signals,
 
       g_signal_query (signal_ids[i], &query);
 
-      if (query.signal_flags & G_SIGNAL_ACTION) {
+      if ((query.signal_flags & G_SIGNAL_ACTION) &&
+          (filter == NULL || filter (&query))) {
         field = g_strdup_printf ("%u", (*index));
         gst_structure_set (signals, field, G_TYPE_UINT,
             query.signal_id, NULL);
@@ -2101,7 +2757,7 @@ print_element_options (GstElement * element, GstStructure * props,
 
   // Get the plugin element signals.
   APPEND_ELEMENT_SIGNALS_SECTION (options);
-  get_object_signals (G_OBJECT (element), &index, signals, options);
+  get_object_signals (G_OBJECT (element), &index, signals, options, NULL);
 
   APPEND_OTHER_OPTS_SECTION (options);
   g_string_append_printf (options, "   (%2s) %-25s: %s\n", MENU_BACK_OPTION,
@@ -2109,6 +2765,28 @@ print_element_options (GstElement * element, GstStructure * props,
 
   g_print ("%s", options->str);
   g_string_free (options, TRUE);
+}
+
+static void
+append_enum_value_hints (GString * info, GType gtype)
+{
+  GEnumClass *enumklass = NULL;
+  guint idx = 0;
+
+  if (!G_TYPE_IS_ENUM (gtype))
+    return;
+
+  g_string_append_printf (info, "\nPossible enum values:\n");
+  enumklass = G_ENUM_CLASS (g_type_class_ref (gtype));
+
+  for (idx = 0; idx < enumklass->n_values; idx++) {
+    GEnumValue *genum = &(enumklass->values[idx]);
+
+    g_string_append_printf (info, "   (%d): %s - %s\n",
+        genum->value, genum->value_nick, genum->value_name);
+  }
+
+  g_type_class_unref (enumklass);
 }
 
 static gboolean
@@ -2151,22 +2829,7 @@ gst_signal_menu (GstElement * element, GAsyncQueue * messages,
     info = g_string_new (NULL);
 
     // Add additional information if the argument is enum.
-    if (G_TYPE_IS_ENUM (gtype)) {
-      GEnumClass *enumklass = NULL;
-      guint idx = 0;
-
-      g_string_append_printf (info, "\nPossible enum values:\n");
-      enumklass = G_ENUM_CLASS (g_type_class_ref (gtype));
-
-      for (idx = 0; idx < enumklass->n_values; idx++) {
-        GEnumValue *genum = &(enumklass->values[idx]);
-
-        g_string_append_printf (info, "   (%d): %s - %s\n",
-            genum->value, genum->value_nick, genum->value_name);
-      }
-
-      g_type_class_unref (enumklass);
-    }
+    append_enum_value_hints (info, gtype);
 
     g_string_append_printf (info, "Enter '%s%s' value for arg%u: ",
         g_type_name (gtype), asterisk ? "*" : "", num);
@@ -2599,6 +3262,395 @@ handle_meta_menu_for_capture (GstAppContext * appctx, gchar ** capture)
   return TRUE;
 }
 
+static gboolean
+schedulable_signal_filter (const GSignalQuery * query)
+{
+  // The flush-buffers signal unlocks the encoder's stream lock, which this
+  // sink pad probe does not hold. It stays available in the interactive
+  // Plugin Mode.
+  if (g_strcmp0 (query->signal_name, "flush-buffers") == 0)
+    return FALSE;
+
+  // A lone ltr-mark or ltr-use is not a valid case in the Frame Event
+  // Scheduler, so both are offered only through the pair option below, which
+  // also validates the GOP. They stay individually available in the
+  // interactive Plugin Mode.
+  if (g_strcmp0 (query->signal_name, "ltr-mark") == 0 ||
+      g_strcmp0 (query->signal_name, "ltr-use") == 0)
+    return FALSE;
+
+  // A GstScheduledAction holds a single scalar GValue.
+  if (query->n_params > 1)
+    return FALSE;
+
+  if (query->n_params == 1 && g_type_is_pointer (query->param_types[0]))
+    return FALSE;
+
+  return TRUE;
+}
+
+static void
+print_c2venc_schedule_menu (GstElement * element, GstStructure * props,
+    GstStructure * sigs, guint * pair_index)
+{
+  GString *options = g_string_new (NULL);
+  guint index = 0;
+
+  APPEND_MENU_HEADER (options);
+
+  APPEND_SCHEDULABLE_PROPERTIES_SECTION (options);
+  get_object_properties (G_OBJECT (element), GST_STATE_PLAYING, &index,
+      props, options);
+
+  APPEND_SCHEDULABLE_SIGNALS_SECTION (options);
+  get_object_signals (G_OBJECT (element), &index, sigs, options,
+      schedulable_signal_filter);
+
+  APPEND_PAIR_SIGNALS_SECTION (options);
+  *pair_index = index;
+  g_string_append_printf (options, "   (%2u) %-25s: %s\n", index,
+      "ltr-mark + ltr-use", "Schedule a ltr-mark + ltr-use pair, validated "
+      "to fall in the same GOP");
+
+  APPEND_OTHER_OPTS_SECTION (options);
+  g_string_append_printf (options, "   (%2s) %-25s: %s\n", MENU_BACK_OPTION,
+      "Back", "Return to the previous menu");
+
+  g_print ("%s", options->str);
+  g_string_free (options, TRUE);
+  g_print ("\nChoose an option: ");
+}
+
+static gboolean
+handle_schedule_property_menu (GstAppContext * appctx, GstElement * element,
+    GstFrameScheduler * sched, const gchar * propname)
+{
+  GParamSpec *propspecs = g_object_class_find_property (
+      G_OBJECT_GET_CLASS (element), propname);
+  gboolean use_bin_file = FALSE;
+  gchar **parts = NULL;
+  gchar *input = NULL;
+  guint64 target_frame = 0, suggested = 0;
+  gboolean active = TRUE;
+
+  // Property roi-mb-map-info carries thousands of scalar elements, so typing
+  // it in as a "<>" literal is impractical; force bin-file input for this
+  // specific property and skip the value-source question entirely. All
+  // other array-type properties keep the generic direct-input/bin-file
+  // choice below.
+  gboolean force_bin_file = (propspecs->value_type == GST_TYPE_ARRAY &&
+      g_str_equal (propname, "roi-mb-map-info"));
+
+  if (force_bin_file) {
+    use_bin_file = TRUE;
+  } else if (propspecs->value_type == GST_TYPE_ARRAY &&
+      !prompt_array_value_source (appctx->messages, &use_bin_file)) {
+    active = FALSE;
+    goto exit;
+  }
+
+  suggested = print_current_frame_hint (sched);
+  if (propspecs->value_type == GST_TYPE_ARRAY) {
+    g_print ("Enter '<target frame>,<%s>' (e.g. '%" G_GUINT64_FORMAT ",%s'): ",
+        use_bin_file ? "bin file path" : "array value", suggested,
+        use_bin_file ? "/data/misc/qmmf/roi.bin" : "<1,2,3>");
+  } else {
+    g_print ("Enter '<target frame>,<value>' (e.g. '%" G_GUINT64_FORMAT
+        ",1'): ", suggested);
+  }
+
+  if (!wait_stdin_message (appctx->messages, &input)) {
+    active = FALSE;
+    goto exit;
+  }
+
+  parts = g_strsplit (input, ",", 2);
+  if (g_strv_length (parts) != 2) {
+    g_printerr ("Invalid input '%s', expected '<target frame>,<value>'\n",
+        input);
+    goto exit;
+  }
+
+  g_strstrip (parts[0]);
+  if (!parse_strict_uint (parts[0], G_MAXUINT64, &target_frame)) {
+    g_printerr ("Invalid frame number: '%s'\n", parts[0]);
+    goto exit;
+  }
+
+  g_strstrip (parts[1]);
+
+  if (propspecs->value_type == GST_TYPE_ARRAY && use_bin_file) {
+    GValue value = G_VALUE_INIT;
+    GError *error = NULL;
+
+    if (build_array_gvalue_from_bin (propspecs, parts[1], &value,
+        &error)) {
+      frame_scheduler_add (sched, target_frame, FALSE, propname, &value);
+      g_value_unset (&value);
+    } else {
+      g_printerr ("ERROR: Failed to build array from bin file: %s\n",
+          error ? error->message : "unknown error");
+      g_clear_error (&error);
+    }
+  } else {
+    GValue value = G_VALUE_INIT;
+
+    g_value_init (&value, G_PARAM_SPEC_VALUE_TYPE (propspecs));
+
+    if (gst_value_deserialize (&value, parts[1]))
+      frame_scheduler_add (sched, target_frame, FALSE, propname, &value);
+    else
+      g_printerr ("Failed to parse value '%s'\n", parts[1]);
+
+    g_value_unset (&value);
+  }
+
+exit:
+  g_strfreev (parts);
+  g_free (input);
+  return active;
+}
+
+static gboolean
+handle_schedule_ltr_pair_menu (GstAppContext * appctx, GstElement * element,
+    GstFrameScheduler * sched)
+{
+  gchar *input = NULL;
+  gchar **parts = NULL;
+  gboolean active = TRUE;
+  guint64 mark_idx = 0, use_mask = 0;
+  guint64 mark_frame = 0, use_frame = 0, suggested = 0;
+  gint idr_interval = 0;
+  GError *error = NULL;
+  GValue mark_value = G_VALUE_INIT, use_value = G_VALUE_INIT;
+
+  suggested = print_current_frame_hint (sched);
+  g_print ("Enter '<mark idx>,<mark frame>,<use idx mask>,<use frame>' "
+      "(e.g. '0,%" G_GUINT64_FORMAT ",1,%" G_GUINT64_FORMAT "'): ",
+      suggested, suggested + SCHEDULE_LTR_PAIR_EXAMPLE_GAP);
+  if (!wait_stdin_message (appctx->messages, &input)) {
+    active = FALSE;
+    goto exit;
+  }
+
+  parts = g_strsplit (input, ",", 4);
+
+  if (g_strv_length (parts) != 4) {
+    g_printerr ("Invalid input '%s', expected '<mark idx>,<mark frame>,"
+        "<use idx mask>,<use frame>'\n", input);
+    goto exit;
+  }
+
+  // Both ltr-mark and ltr-use take a guint argument, so bound both to
+  // G_MAXUINT.
+  g_strstrip (parts[0]);
+  if (!parse_strict_uint (parts[0], G_MAXUINT, &mark_idx)) {
+    g_printerr ("Invalid mark idx: '%s'\n", parts[0]);
+    goto exit;
+  }
+
+  g_strstrip (parts[1]);
+  if (!parse_strict_uint (parts[1], G_MAXUINT64, &mark_frame)) {
+    g_printerr ("Invalid mark frame number: '%s'\n", parts[1]);
+    goto exit;
+  }
+
+  g_strstrip (parts[2]);
+  if (!parse_strict_uint (parts[2], G_MAXUINT, &use_mask)) {
+    g_printerr ("Invalid use idx mask: '%s'\n", parts[2]);
+    goto exit;
+  }
+
+  g_strstrip (parts[3]);
+  if (!parse_strict_uint (parts[3], G_MAXUINT64, &use_frame)) {
+    g_printerr ("Invalid use frame number: '%s'\n", parts[3]);
+    goto exit;
+  }
+
+  g_object_get (G_OBJECT (element), "idr-interval", &idr_interval, NULL);
+
+  if (!validate_same_gop (element, sched, idr_interval, mark_frame, use_frame,
+      &error)) {
+    g_printerr ("\nWARNING: GOP validation failed: %s, refusing to "
+        "schedule.\n\n", error ? error->message : "unknown error");
+    g_clear_error (&error);
+    goto exit;
+  }
+
+  g_value_init (&mark_value, G_TYPE_UINT);
+  g_value_set_uint (&mark_value, (guint) mark_idx);
+
+  g_value_init (&use_value, G_TYPE_UINT);
+  g_value_set_uint (&use_value, (guint) use_mask);
+
+  // Each action is already reported by frame_scheduler_add().
+  frame_scheduler_add_pair (sched, mark_frame, "ltr-mark", &mark_value,
+      use_frame, "ltr-use", &use_value);
+
+exit:
+  g_strfreev (parts);
+  g_value_unset (&mark_value);
+  g_value_unset (&use_value);
+  g_free (input);
+  return active;
+}
+
+static gboolean
+handle_schedule_signal_menu (GstAppContext * appctx,
+    GstFrameScheduler * sched, guint signal_id)
+{
+  GSignalQuery query = {};
+  gchar *input = NULL;
+  guint64 target_frame = 0, suggested = 0;
+  gboolean active = TRUE;
+
+  g_signal_query (signal_id, &query);
+
+  if (query.n_params == 0) {
+    suggested = print_current_frame_hint (sched);
+    g_print ("Enter target frame for '%s' (e.g. '%" G_GUINT64_FORMAT "'): ",
+        query.signal_name, suggested);
+
+    if (!wait_stdin_message (appctx->messages, &input)) {
+      active = FALSE;
+      goto exit;
+    }
+
+    if (!parse_strict_uint (input, G_MAXUINT64, &target_frame)) {
+      g_printerr ("Invalid frame number: '%s'\n", input);
+      goto exit;
+    }
+
+    frame_scheduler_add (sched, target_frame, TRUE, query.signal_name,
+        NULL);
+  } else {
+    GType gtype = query.param_types[0];
+    GValue value = G_VALUE_INIT;
+    gchar **parts = NULL;
+    GString *info = g_string_new (NULL);
+
+    append_enum_value_hints (info, gtype);
+
+    suggested = print_current_frame_hint (sched);
+    g_string_append_printf (info,
+        "Enter '<target frame>,<%s value>' (e.g. '%" G_GUINT64_FORMAT
+        ",1'): ", g_type_name (gtype), suggested);
+    g_print ("%s", info->str);
+    g_string_free (info, TRUE);
+
+    if (!wait_stdin_message (appctx->messages, &input)) {
+      active = FALSE;
+      goto exit;
+    }
+
+    parts = g_strsplit (input, ",", 2);
+    if (g_strv_length (parts) != 2) {
+      g_printerr ("Invalid input '%s', expected '<target frame>,<value>'"
+          "\n", input);
+      g_strfreev (parts);
+      goto exit;
+    }
+
+    g_strstrip (parts[0]);
+    if (!parse_strict_uint (parts[0], G_MAXUINT64, &target_frame)) {
+      g_printerr ("Invalid frame number: '%s'\n", parts[0]);
+      g_strfreev (parts);
+      goto exit;
+    }
+
+    g_strstrip (parts[1]);
+    g_value_init (&value, gtype);
+
+    if (gst_value_deserialize (&value, parts[1]))
+      frame_scheduler_add (sched, target_frame, TRUE, query.signal_name,
+          &value);
+    else
+      g_printerr ("Failed to parse value '%s'\n", parts[1]);
+
+    g_value_unset (&value);
+    g_strfreev (parts);
+  }
+
+exit:
+  g_free (input);
+  return active;
+}
+
+static gboolean
+handle_c2venc_schedule_menu (GstAppContext * appctx, gchar ** schedule)
+{
+  GstElement *element = NULL;
+  GstFrameScheduler *sched = NULL;
+  GstStructure *props = gst_structure_new_empty ("properties");
+  GstStructure *sigs = gst_structure_new_empty ("signals");
+  gchar *chosen_index = NULL;
+  gchar *input = NULL;
+  gchar *pair_str = NULL;
+  guint pair_index = 0;
+  gboolean active = TRUE;
+
+  element = select_element_from_pipeline (appctx, "qtic2venc", &chosen_index);
+  g_free (chosen_index);
+
+  if (element == NULL) {
+    g_printerr ("ERROR: No qtic2venc element found/selected in the "
+        "pipeline!\n");
+    *schedule = NULL;
+    gst_structure_free (props);
+    gst_structure_free (sigs);
+    return TRUE;
+  }
+
+  sched = ensure_frame_scheduler (element);
+  if (sched == NULL) {
+    gst_object_unref (element);
+    *schedule = NULL;
+    gst_structure_free (props);
+    gst_structure_free (sigs);
+    return TRUE;
+  }
+
+  print_c2venc_schedule_menu (element, props, sigs, &pair_index);
+
+  if (!wait_stdin_message (appctx->messages, &input)) {
+    active = FALSE;
+    goto exit;
+  }
+
+  if (g_str_equal (input, MENU_BACK_OPTION)) {
+    *schedule = NULL;
+    goto exit;
+  }
+
+  if (gst_structure_has_field (props, input)) {
+    const gchar *propname = gst_structure_get_string (props, input);
+
+    active = handle_schedule_property_menu (appctx, element, sched, propname);
+  } else if (gst_structure_has_field (sigs, input)) {
+    guint signal_id = 0;
+
+    gst_structure_get_uint (sigs, input, &signal_id);
+    active = handle_schedule_signal_menu (appctx, sched, signal_id);
+  } else {
+    pair_str = g_strdup_printf ("%u", pair_index);
+
+    if (g_str_equal (input, pair_str))
+      active = handle_schedule_ltr_pair_menu (appctx, element, sched);
+    else
+      g_printerr ("Invalid option: '%s'\n", input);
+  }
+
+exit:
+  // Note that *schedule stays non-NULL on success so the Scheduler menu stays
+  // open; only MENU_BACK_OPTION clears it.
+  g_free (pair_str);
+  g_free (input);
+  gst_structure_free (props);
+  gst_structure_free (sigs);
+  gst_object_unref (element);
+  return active;
+}
+
 static void
 print_pipeline_options (GstElement * pipeline)
 {
@@ -2623,6 +3675,9 @@ print_pipeline_options (GstElement * pipeline)
       "Capture with META", "Input metadata for image capture");
   g_string_append_printf (options, "   (%s) %-25s: %s\n", PLUGIN_MODE_OPTION,
       "Plugin Mode", "Choose a plugin which to control");
+  g_string_append_printf (options, "   (%s) %-25s: %s\n", SCHEDULE_OPTION,
+      "Frame Event Scheduler", "Schedule qtic2venc runtime property/signal "
+      "updates for a future target frame");
   g_string_append_printf (options, "   (%s) %-25s: %s\n", QUIT_OPTION,
       "Quit", "Exit the application");
 
@@ -2632,7 +3687,7 @@ print_pipeline_options (GstElement * pipeline)
 
 static gboolean
 gst_pipeline_menu (GstAppContext *appctx, GstElement ** element, gchar ** prop,
-    gchar ** capture)
+    gchar ** capture, gchar ** schedule)
 {
   gchar *input = NULL;
   gboolean active = TRUE;
@@ -2706,6 +3761,25 @@ gst_pipeline_menu (GstAppContext *appctx, GstElement ** element, gchar ** prop,
     } else {
       g_print ("\nMetadata for capture should be set or check in PLAYING state.\n");
       active = FALSE;
+      goto exit;
+    }
+
+  } else if (g_str_equal (input, SCHEDULE_OPTION)) {
+    gst_element_get_state (pipeline, &target_state, NULL, 0);
+
+    if (target_state == GST_STATE_PLAYING) {
+      if ((*schedule) == NULL) {
+        *schedule = const_cast <gchar *> ("qtic2venc-schedule");
+      } else {
+        g_printerr ("Unexpected non-NULL schedule state in "
+            "gst_pipeline_menu()\n");
+        active = FALSE;
+      }
+      goto exit;
+    } else {
+      g_printerr ("\nWARNING: Frame-scheduled actions can only be set in "
+          "PLAYING state. Currently in %s state.\n",
+          gst_element_state_get_name (target_state));
       goto exit;
     }
 
@@ -2936,6 +4010,8 @@ gst_property_menu (GstElement * element, GAsyncQueue * messages,
   print_property_info (object, propspecs);
 
   if (propspecs->flags & G_PARAM_WRITABLE) {
+    // Array properties here keep the gst-launch "<>" literal syntax; bin-file
+    // input is only offered in Frame Scheduler Mode.
     g_print ("\nEnter value (or press Enter to keep current one): ");
 
     // If FALSE is returned termination signal has been issued.
@@ -2954,6 +4030,8 @@ gst_property_menu (GstElement * element, GAsyncQueue * messages,
 
       if (gst_value_deserialize (&value, input))
         g_object_set_property (object, propname, &value);
+
+      g_value_unset (&value);
     }
   } else if (propspecs->flags & G_PARAM_READABLE) {
     g_print ("\nRead-Only property. Press Enter to continue...");
@@ -3018,6 +4096,7 @@ main_menu (gpointer userdata)
   GstElement *element = NULL;
   gchar *prop = NULL;
   gchar *capture = NULL;
+  gchar *schedule = NULL;
   gboolean active = TRUE;
 
   ::camera::CameraMetadata *meta_collect = nullptr;
@@ -3025,14 +4104,17 @@ main_menu (gpointer userdata)
 
   while (active) {
     // In case no element has been chosen enter in the pipeline menu.
-    if (NULL == element && prop == NULL && capture == NULL)
-      active = gst_pipeline_menu (appctx, &element, &prop, &capture);
+    if (NULL == element && prop == NULL && capture == NULL && schedule == NULL)
+      active = gst_pipeline_menu (appctx, &element, &prop, &capture, &schedule);
     else if (NULL != element && prop == NULL)
       active = gst_element_menu (&element, appctx->messages);
     else if (NULL == element && prop != NULL && capture == NULL)
       active = handle_metadata_menu (appctx, &prop, meta_collect);
     else if (NULL == element && prop == NULL && capture != NULL)
       active = capture_metadata_menu (appctx, &capture, meta_collect);
+    else if (NULL == element && prop == NULL && capture == NULL &&
+        schedule != NULL)
+      active = handle_c2venc_schedule_menu (appctx, &schedule);
     else
       g_printerr ("Invalid menu state, element != NULL && prop != NULL\n");
   }
@@ -3122,6 +4204,7 @@ main (gint argc, gchar *argv[])
     pipeline = g_strdup (GST_CAMERA_PIPELINE);
 
   g_print ("Creating pipeline %s\n", pipeline);
+
   appctx->pipeline = gst_parse_launch (pipeline, &error);
 
   // Check for errors on pipe creation.
@@ -3180,6 +4263,15 @@ main (gint argc, gchar *argv[])
   }
 
   gst_object_unref (element);
+
+  // Pre-install the frame scheduler probe on qtic2venc (if present) so it
+  // starts matching pending scheduled actions against incoming frames as
+  // early as possible.
+  if ((element =
+      get_element_from_pipeline (appctx->pipeline, "qtic2venc")) != NULL) {
+    ensure_frame_scheduler (element);
+    gst_object_unref (element);
+  }
 
   // Initialize main loop.
   if ((appctx->mloop = g_main_loop_new (NULL, FALSE)) == NULL) {

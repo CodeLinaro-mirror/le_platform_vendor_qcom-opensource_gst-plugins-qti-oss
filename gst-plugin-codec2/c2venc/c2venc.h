@@ -96,6 +96,7 @@ struct _GstC2VEncoder {
   gint32               chroma_qp_offset;
   GstC2EncodingMode    encoding_mode;
   GstC2Cac             cac;
+  GValue               xtraparams;
 };
 
 struct _GstC2VEncoderClass {

@@ -460,6 +460,26 @@ gst_c2_engine_set_parameter (GstC2Engine * engine, guint type, gpointer payload)
   C2Module *c2module = engine->c2module;
 
   try {
+    if (type == GST_C2_PARAM_XTRAPARAMS) {
+      // Each structure is named after a parameter and its fields hold the values to set.
+      const GValue *array = reinterpret_cast<const GValue *>(payload);
+      gboolean success = TRUE;
+
+      for (guint idx = 0; idx < gst_value_array_get_size (array); idx++) {
+        const GValue *item = gst_value_array_get_value (array, idx);
+        const GstStructure *structure =
+            reinterpret_cast<const GstStructure *>(g_value_get_boxed (item));
+        const gchar *name = gst_structure_get_name (structure);
+
+        if (c2module->UpdateParam (name, GstC2Utils::StructureToMap (structure)) != C2_OK) {
+          GST_ERROR ("Failed to update parameter '%s'!", name);
+          success = FALSE;
+        }
+      }
+
+      return success;
+    }
+
     std::unique_ptr<C2Param> c2param;
     GstC2Utils::UnpackPayload(type, payload, c2param);
 
@@ -663,6 +683,11 @@ gst_c2_engine_queue (GstC2Engine * engine, GstC2QueueItem * item)
   if (GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_DROPPABLE))
     flags |= C2FrameData::FLAG_DROP_FRAME;
 
+  // distinguish between VCL and non-VCL(SPS, PPS .etc) NAL input
+  if (GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_HEADER) &&
+      GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_DELTA_UNIT))
+    flags |= C2FrameData::FLAG_CODEC_CONFIG;
+
   if (GST_CLOCK_TIME_IS_VALID (GST_BUFFER_DTS (buffer)))
     timestamp = GST_TIME_AS_USECONDS (GST_BUFFER_DTS (buffer));
   else if (GST_CLOCK_TIME_IS_VALID (GST_BUFFER_PTS (buffer)))
@@ -684,6 +709,13 @@ gst_c2_engine_queue (GstC2Engine * engine, GstC2QueueItem * item)
             reinterpret_cast<GstC2QuantMbmapInfo*>(item->userdata);
         GstC2Utils::UnpackPayload(GST_C2_PARAM_ROI_MBMAP_INFO,
             mbmapinfo, c2param);
+        break;
+      }
+      case GST_C2_USERDATA_TYPE_END_OF_PICTURE: {
+        gboolean end_of_picture = GPOINTER_TO_INT (item->userdata) ? TRUE : FALSE;
+
+        GstC2Utils::UnpackPayload (GST_C2_PARAM_END_OF_PICTURE_MARKER,
+            &end_of_picture, c2param);
         break;
       }
       default:

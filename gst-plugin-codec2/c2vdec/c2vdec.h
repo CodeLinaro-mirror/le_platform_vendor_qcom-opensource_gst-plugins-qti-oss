@@ -44,6 +44,7 @@ struct _GstC2VDecoder {
   /// Properties
   gboolean           secure;
   gboolean           slice;
+  GValue             xtraparams;
 };
 
 struct _GstC2VDecoderClass {

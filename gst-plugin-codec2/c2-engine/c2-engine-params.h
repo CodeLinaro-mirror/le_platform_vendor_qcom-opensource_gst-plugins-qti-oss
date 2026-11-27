@@ -76,6 +76,7 @@ enum {
   GST_C2_PARAM_HDR_STATIC_METADATA,  // GstC2HdrStaticMetadata
 #endif // (GST_VERSION_MAJOR >= 1) && (GST_VERSION_MINOR >= 18)
   GST_C2_PARAM_COLOR_ASPECTS_TUNING, // GstVideoColorimetry
+  GST_C2_PARAM_COLOR_ASPECTS_INFO,   // GstVideoColorimetry
   GST_C2_PARAM_REPORT_AVG_QP,        // gboolean
   GST_C2_PARAM_LTR_MARK,             // guint32
   GST_C2_PARAM_IN_SAMPLE_RATE,       // guint32
@@ -106,6 +107,7 @@ enum {
   GST_C2_PARAM_VIDEO_FENCE,          // GstC2VideoFence
   GST_C2_PARAM_VIDEO_FENCE_TYPE_INFO, // GstC2VideoFenceTypeInfo
   GST_C2_PARAM_END_OF_PICTURE_MARKER, // gboolean
+  GST_C2_PARAM_XTRAPARAMS,           // const GValue * (GST_TYPE_ARRAY of GstStructure)
 };
 
 typedef enum {
