@@ -743,7 +743,7 @@ video_pad_set_property (GObject * object, guint property_id,
       break;
     }
     case PROP_VIDEO_EXTRA_BUFFERS:
-      pad->xtrabufs = g_value_get_uint (value);
+      pad->xtrabufs = g_value_get_int (value);
       break;
     case PROP_VIDEO_SUPER_BUFFER:
       pad->super_buffer_mode = g_value_get_boolean(value);
@@ -808,7 +808,7 @@ video_pad_get_property (GObject * object, guint property_id, GValue * value,
       break;
     }
     case PROP_VIDEO_EXTRA_BUFFERS:
-      g_value_set_uint (value, pad->xtrabufs);
+      g_value_set_int (value, pad->xtrabufs);
       break;
     case PROP_VIDEO_SUPER_BUFFER:
       g_value_set_boolean (value, pad->super_buffer_mode);
@@ -895,9 +895,9 @@ qmmfsrc_video_pad_class_init (GstQmmfSrcVideoPadClass * klass)
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
           GST_PARAM_MUTABLE_PLAYING));
   g_object_class_install_property (gobject, PROP_VIDEO_EXTRA_BUFFERS,
-      g_param_spec_uint ("extra-buffers", "Extra Buffers",
-          "Number of additional buffers that will be allocated.",
-          0, G_MAXUINT, DEFAULT_PROP_EXTRA_BUFFERS,
+      g_param_spec_int ("extra-buffers", "Extra Buffers",
+          "Buffer count adjustment; negative values reduce allocated buffers.",
+          G_MININT, G_MAXINT, DEFAULT_PROP_EXTRA_BUFFERS,
           G_PARAM_CONSTRUCT | G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
           GST_PARAM_MUTABLE_READY));
   g_object_class_install_property (gobject, PROP_VIDEO_ROTATE,

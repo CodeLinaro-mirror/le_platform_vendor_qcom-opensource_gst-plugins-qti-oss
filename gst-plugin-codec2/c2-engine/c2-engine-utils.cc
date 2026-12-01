@@ -1056,18 +1056,28 @@ bool GstC2Utils::UnpackPayload(uint32_t type, void* payload,
       GstC2HdrStaticMetadata* hdrmeta =
           reinterpret_cast<GstC2HdrStaticMetadata*>(payload);
 
-      hdr_info.mastering.red.x = hdrmeta->mdispinfo.display_primaries[0].x;
-      hdr_info.mastering.red.y = hdrmeta->mdispinfo.display_primaries[0].y;
-      hdr_info.mastering.green.x = hdrmeta->mdispinfo.display_primaries[1].x;
-      hdr_info.mastering.green.y = hdrmeta->mdispinfo.display_primaries[1].y;
-      hdr_info.mastering.blue.x = hdrmeta->mdispinfo.display_primaries[2].x;
-      hdr_info.mastering.blue.y = hdrmeta->mdispinfo.display_primaries[2].y;
-      hdr_info.mastering.white.x = hdrmeta->mdispinfo.white_point.x;
-      hdr_info.mastering.white.y = hdrmeta->mdispinfo.white_point.y;
+      // GStreamer primaries/white point are in units of 0.00002 and luminance
+      // in units of 0.0001 cd/m^2, while Codec2 expects [0-1] and cd/m^2.
+      hdr_info.mastering.red.x =
+          hdrmeta->mdispinfo.display_primaries[0].x / 50000.0f;
+      hdr_info.mastering.red.y =
+          hdrmeta->mdispinfo.display_primaries[0].y / 50000.0f;
+      hdr_info.mastering.green.x =
+          hdrmeta->mdispinfo.display_primaries[1].x / 50000.0f;
+      hdr_info.mastering.green.y =
+          hdrmeta->mdispinfo.display_primaries[1].y / 50000.0f;
+      hdr_info.mastering.blue.x =
+          hdrmeta->mdispinfo.display_primaries[2].x / 50000.0f;
+      hdr_info.mastering.blue.y =
+          hdrmeta->mdispinfo.display_primaries[2].y / 50000.0f;
+      hdr_info.mastering.white.x =
+          hdrmeta->mdispinfo.white_point.x / 50000.0f;
+      hdr_info.mastering.white.y =
+          hdrmeta->mdispinfo.white_point.y / 50000.0f;
       hdr_info.mastering.maxLuminance =
-          hdrmeta->mdispinfo.max_display_mastering_luminance;
+          hdrmeta->mdispinfo.max_display_mastering_luminance / 10000.0f;
       hdr_info.mastering.minLuminance =
-          hdrmeta->mdispinfo.min_display_mastering_luminance;
+          hdrmeta->mdispinfo.min_display_mastering_luminance / 10000.0f;
       hdr_info.maxCll = hdrmeta->clightlevel.max_content_light_level;
       hdr_info.maxFall = hdrmeta->clightlevel.max_frame_average_light_level;
       c2param = C2Param::Copy (hdr_info);
