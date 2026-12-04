@@ -488,7 +488,14 @@ gst_c2_engine_queue (GstC2Engine * engine, GstVideoCodecFrame * frame)
   uint32_t flags = 0;
 
   // Check and wait in case maximum number of pending frames has been reached.
+  // This macro locks/unlocks engine->lock internally, so call it before taking
+  // engine->lock for the queue path.
   GST_C2_ENGINE_CHECK_AND_WAIT_PENDING_WORK (engine, MAX_NUM_PENDING_WORK);
+
+  // Reuse the existing engine mutex to serialize queue processing for this
+  // engine instance. Keep this after the pending-work wait to avoid recursive
+  // locking on the same GMutex.
+  g_mutex_lock (&engine->lock);
 
   if (GST_C2_MODE_ENCODE (engine) && (gst_buffer_n_memory (buffer) > 0) &&
       gst_is_fd_memory (gst_buffer_peek_memory (buffer, 0))) {
@@ -496,7 +503,10 @@ gst_c2_engine_queue (GstC2Engine * engine, GstVideoCodecFrame * frame)
     c2buffer = GstC2Utils::ImportGraphicBuffer (buffer);
   } else if (GST_C2_MODE_ENCODE (engine) && (gst_buffer_n_memory (buffer) > 0)) {
     GstVideoMeta *vmeta = gst_buffer_get_video_meta (buffer);
-    g_return_val_if_fail (vmeta != NULL, FALSE);
+    if (vmeta == NULL) {
+      g_mutex_unlock (&engine->lock);
+      g_return_val_if_fail (vmeta != NULL, FALSE);
+    }
 
     gboolean isubwc = GST_BUFFER_FLAG_IS_SET (buffer, GST_VIDEO_BUFFER_FLAG_UBWC);
     C2PixelFormat format = GstC2Utils::PixelFormat(vmeta->format, isubwc);
@@ -511,6 +521,7 @@ gst_c2_engine_queue (GstC2Engine * engine, GstVideoCodecFrame * frame)
       block = c2mem->Fetch(width, height, format);
     } catch (std::exception& e) {
       GST_ERROR ("Failed to fetch memory block, error: '%s'!", e.what());
+      g_mutex_unlock (&engine->lock);
       return FALSE;
     }
 
@@ -530,6 +541,7 @@ gst_c2_engine_queue (GstC2Engine * engine, GstVideoCodecFrame * frame)
       block = c2mem->Fetch(size);
     } catch (std::exception& e) {
       GST_ERROR ("Failed to fetch memory block, error: '%s'!", e.what());
+      g_mutex_unlock (&engine->lock);
       return FALSE;
     }
 
@@ -556,12 +568,15 @@ gst_c2_engine_queue (GstC2Engine * engine, GstVideoCodecFrame * frame)
 
   try {
     c2module->Queue (c2buffer, settings, index, timestamp, flags);
-    GST_C2_ENGINE_INCREMENT_PENDING_WORK (engine);  // Only increment on success
+    // engine->lock is already held.
+    engine->n_pending++;
     GST_DEBUG ("Queued buffer %p", buffer);
   } catch (std::exception& e) {
     GST_ERROR ("Failed to queue frame, error: '%s'!", e.what());
+    g_mutex_unlock (&engine->lock);
     return FALSE;
   }
 
+  g_mutex_unlock (&engine->lock);
   return TRUE;
 }

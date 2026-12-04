@@ -106,6 +106,10 @@ std::shared_ptr<C2LinearBlock> C2LinearMemory::Fetch(uint32_t size) {
     throw Exception("Unable to create linear block, error: ", status, " !");
   }
 
+  // Store the allocated capacity so callers can validate the copy size before
+  // updating mSize to the actual compressed access-unit payload size.
+  block->mSize = capacity;
+
   return block;
 }
 

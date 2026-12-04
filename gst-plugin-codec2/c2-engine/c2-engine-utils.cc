@@ -1219,7 +1219,11 @@ std::shared_ptr<C2Buffer> GstC2Utils::CreateBuffer(
 
   // Get the GST video metadata for the source strides.
   GstVideoMeta *vmeta = gst_buffer_get_video_meta (buffer);
-  g_return_val_if_fail (vmeta != NULL, FALSE);
+  if (vmeta == nullptr) {
+    GST_ERROR ("GstVideoMeta instance is NULL");
+    gst_buffer_unmap (buffer, &map);
+    return nullptr;
+  }
 
   // Fetch the array of pointers to the planes.
   uint8_t *const *data = view.data();
@@ -1227,15 +1231,23 @@ std::shared_ptr<C2Buffer> GstC2Utils::CreateBuffer(
   auto handle = static_cast<const android::C2HandleGBM*>(block->handle());
   if (nullptr == handle) {
     GST_ERROR ("C2HandleGBM instance is NULL");
+    gst_buffer_unmap (buffer, &map);
     return nullptr;
   }
 
   for (uint32_t idx = 0; idx < vmeta->n_planes; idx++) {
     uint32_t n_rows = (idx == 0) ? vmeta->height : (vmeta->height / 2);
 
+    if (vmeta->stride[idx] > static_cast<gint>(handle->mInts.stride)) {
+      GST_ERROR ("Source stride (%d) exceeds destination stride (%u) for plane %u!",
+          vmeta->stride[idx], handle->mInts.stride, idx);
+      gst_buffer_unmap (buffer, &map);
+      return nullptr;
+    }
+
     // Set the source and destination pointers for the next plane.
     uint8_t *source = static_cast<uint8_t*>(map.data) + vmeta->offset[idx];
-     uint8_t *destination = static_cast<uint8_t*>(data[0]) +
+    uint8_t *destination = static_cast<uint8_t*>(data[0]) +
         (idx * handle->mInts.stride * handle->mInts.sliceHeight);
 
     for (uint32_t num = 0; num < n_rows; num++) {
@@ -1260,13 +1272,25 @@ std::shared_ptr<C2Buffer> GstC2Utils::CreateBuffer(
 std::shared_ptr<C2Buffer> GstC2Utils::CreateBuffer(
     GstBuffer* buffer, std::shared_ptr<C2LinearBlock>& block) {
 
-  if (!block) {
+  // Keep the C2LinearBlock and its backing allocation alive for the full
+  // map/copy/share sequence.  The decoder queue path can run from multiple
+  // qtic2vdec instances, so do not rely on the caller's reference alone while
+  // the mapped pointer is being written.
+  std::shared_ptr<C2LinearBlock> blockRef = block;
+
+  if (!blockRef) {
     GST_ERROR ("C2LinearBlock is NULL!");
     return nullptr;
   }
-  C2WriteView view = block->map().get();
+
+  C2WriteView view = blockRef->map().get();
   if (view.error() != C2_OK) {
     GST_ERROR ("Failed to map C2 linear block, error %d !", view.error());
+    return nullptr;
+  }
+
+  if (view.base() == nullptr) {
+    GST_ERROR ("C2WriteView base pointer is NULL after successful map!");
     return nullptr;
   }
 
@@ -1277,13 +1301,15 @@ std::shared_ptr<C2Buffer> GstC2Utils::CreateBuffer(
     return nullptr;
   }
 
+  // Do NOT compare map.size against blockRef->size() here: mSize is 0 until
+  // we set it below.  c2mem->Fetch(size) guarantees capacity >= size.
   memcpy (static_cast<void*>(view.base()), static_cast<void*>(map.data), map.size);
-  block->mSize = map.size;
+  blockRef->mSize = map.size;
 
   gst_buffer_unmap (buffer, &map);
 
-  auto c2buffer = C2Buffer::CreateLinearBuffer(block->share(block->offset(),
-                                               block->size(), ::C2Fence()));
+  auto c2buffer = C2Buffer::CreateLinearBuffer(blockRef->share(blockRef->offset(),
+                                               blockRef->size(), ::C2Fence()));
   if (!c2buffer) {
     GST_ERROR ("Failed to create linear C2 buffer!");
     return nullptr;
@@ -1299,7 +1325,7 @@ public:
                     C2Allocator::id_t allocator_id,
                     android::C2HandleGBM * handle)
       : C2GraphicAllocation(width, height),
-        base_(nullptr), mapsize_(0),
+        base_(nullptr), mapsize_(0), bo_(nullptr),
         allocator_id_(allocator_id),
         handle_(handle) {}
   ~C2VencBuffWrapper() { delete handle_; }
@@ -1334,18 +1360,19 @@ std::shared_ptr<C2Buffer> GstC2Utils::ImportGraphicBuffer(GstBuffer* buffer) {
   GstVideoMeta *vmeta = gst_buffer_get_video_meta (buffer);
   g_return_val_if_fail (vmeta != NULL, nullptr);
 
-  ::android::C2HandleGBM *handle = new android::C2HandleGBM();
+  // Use unique_ptr to prevent memory leak if make_shared throws
+  std::unique_ptr<android::C2HandleGBM> handle_owner(new android::C2HandleGBM());
+  android::C2HandleGBM *handle = handle_owner.get();
 
   if (!GstC2Utils::ImportHandleInfo(buffer, handle)) {
     GST_ERROR ("Failed to import handle info !");
-    delete handle;
-
     return nullptr;
   }
 
+  // Transfer ownership of handle to C2VencBuffWrapper (its destructor calls delete handle_)
   std::shared_ptr<C2GraphicAllocation> allocation =
       std::make_shared<C2VencBuffWrapper>(vmeta->width, vmeta->height,
-          android::C2PlatformAllocatorStore::DEFAULT_GRAPHIC, handle);
+          android::C2PlatformAllocatorStore::DEFAULT_GRAPHIC, handle_owner.release());
 
   std::shared_ptr<C2GraphicBlock> block =
       _C2BlockFactory::CreateGraphicBlock(allocation);
