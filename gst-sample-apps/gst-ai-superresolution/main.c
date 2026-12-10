@@ -394,7 +394,7 @@ create_pipe (GstAppContext * appctx, const GstAppOptions options)
 
   // 2.4 Set filter capabilities
   pad_filter = gst_caps_new_simple ("video/x-raw",
-    "format", G_TYPE_STRING, "RGB", NULL);
+    "format", G_TYPE_STRING, "RGBA", NULL);
   g_object_set (G_OBJECT (filter), "caps", pad_filter, NULL);
   gst_caps_unref (pad_filter);
 

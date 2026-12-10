@@ -553,8 +553,7 @@ create_pipe (GstAppContext * appctx, GstAppOptions * options)
 
   // Set the properties of pad_filter for negotiation with qtivcomposer
   pad_filter = gst_caps_new_simple ("video/x-raw",
-      "format", G_TYPE_STRING, "BGRA",
-      "width", G_TYPE_INT, 256, "height", G_TYPE_INT, 144, NULL);
+      "format", G_TYPE_STRING, "RGBA", NULL);
 
   g_object_set (G_OBJECT (segmentation_filter), "caps", pad_filter, NULL);
   gst_caps_unref (pad_filter);

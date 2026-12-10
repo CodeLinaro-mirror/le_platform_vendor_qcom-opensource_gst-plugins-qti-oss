@@ -266,9 +266,7 @@ set_ml_params (GstElement * qtimlpostprocess,
   if (g_strcmp0 (options.post_process, "qtimlvsegmentation") == 0) {
     // set qtimlvsegmentation properties
     pad_filter = gst_caps_new_simple ("video/x-raw",
-        "format", G_TYPE_STRING, "BGRA",
-        "width", G_TYPE_INT, 256,
-        "height", G_TYPE_INT, 144, NULL);
+        "format", G_TYPE_STRING, "RGBA", NULL);
     g_object_set (G_OBJECT (filter), "caps", pad_filter, NULL);
   } else if (g_strcmp0 (options.post_process, "qtimlvdetection") == 0) {
     // set qtimlvdetection properties
@@ -278,7 +276,7 @@ set_ml_params (GstElement * qtimlpostprocess,
     g_object_set (G_OBJECT (qtimlpostprocess), "settings", settings, NULL);
     g_object_set (G_OBJECT (qtimlpostprocess), "results", 10, NULL);
     pad_filter = gst_caps_new_simple ("video/x-raw",
-        "format", G_TYPE_STRING, "BGRA",
+        "format", G_TYPE_STRING, "RGBA",
         "width", G_TYPE_INT, 640,
         "height", G_TYPE_INT, 360, NULL);
     g_object_set (G_OBJECT (filter), "caps", pad_filter, NULL);
@@ -790,7 +788,7 @@ create_pipe (GstAppContext * appctx, const GstAppOptions  options[],
     g_object_set (G_OBJECT (waylandsink), "fullscreen", TRUE, NULL);
     g_object_set (G_OBJECT (waylandsink), "sync", TRUE, NULL);
 
-    g_object_set (G_OBJECT (fpsdisplaysink), "sync", FALSE, NULL);
+    g_object_set (G_OBJECT (fpsdisplaysink), "sync", TRUE, NULL);
     g_object_set (G_OBJECT (fpsdisplaysink), "signal-fps-measurements", TRUE,
         NULL);
     g_object_set (G_OBJECT (fpsdisplaysink), "text-overlay", TRUE, NULL);

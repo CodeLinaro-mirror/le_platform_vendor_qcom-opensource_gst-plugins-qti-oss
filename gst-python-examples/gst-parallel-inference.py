@@ -44,7 +44,7 @@ Default Segmentation model:        {DEFAULT_TFLITE_SEGMENTATION_MODEL}
 Default Segmentation Labels:       {DEFAULT_SEGMENTATION_LABELS}
 """
 
-GST_VIDEO_CLASSIFICATION_OPERATION_SOFTMAX = 1
+GST_ML_CLASSIFICATION_OPERATION_SOFTMAX = 1
 
 QUEUE_COUNT = 22
 GST_PIPELINE_CNT = 4
@@ -436,13 +436,13 @@ def create_pipeline(pipeline):
         if i == GST_SEGMENTATION:
             elements[f"capsfilter{i}"].set_property(
                 "caps", Gst.Caps.from_string(
-                    "video/x-raw,width=256,height=144,"
+                    "video/x-raw,format=RGBA"
                 )
             )
         else:
             elements[f"capsfilter{i}"].set_property(
                 "caps", Gst.Caps.from_string(
-                    "video/x-raw,format=BGRA,width=640,height=360"
+                    "video/x-raw,format=RGBA"
                 )
             )
 
