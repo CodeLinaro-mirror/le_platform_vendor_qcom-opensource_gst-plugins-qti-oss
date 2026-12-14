@@ -2885,7 +2885,11 @@ gboolean gst_qmmf_context_dynamic_capture_image(
 
   if (!metadata.empty()) {
     ::camera::CameraMetadata video_meta;
-    guint tag_id = get_vendor_tag_by_name("com.qti.chi.smartcapture", "halfclick");
+    guint tag_id;
+    tag_id = get_vendor_tag_by_name("com.qti.chi.smartcapture", "halfclick");
+    if (tag_id == 0)
+      tag_id = get_vendor_tag_by_name("com.qualcomm.qti.smartcapture",
+          "enableHalfClick");
 
     if (tag_id != 0) {
       gint32 halfclick_value = 0;

@@ -1578,7 +1578,7 @@ create_stream (GstAppContext *appctx, GstStreamInfo type,
   } else {
     /* Appsink: allocate extra buffers to match queue size */
     g_object_set (G_OBJECT (stream->qmmf_pad),
-        "extra-buffers", (guint) appctx->queue_size, NULL);
+        "extra-buffers", (gint) appctx->queue_size, NULL);
     if (appctx->mode == GST_TAPOUT_RDI)
     g_object_set (G_OBJECT (stream->qmmf_pad), "attach-cam-meta", TRUE, NULL);
     ret = create_appsink_stream (appctx, stream, qtiqmmfsrc);
