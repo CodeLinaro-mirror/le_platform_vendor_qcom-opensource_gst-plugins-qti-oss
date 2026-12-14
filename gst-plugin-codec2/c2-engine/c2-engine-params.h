@@ -96,6 +96,7 @@ enum {
   GST_C2_PARAM_BITRATE_BOOST_MARGIN, // gint32
   GST_C2_PARAM_TIME_DELTA_BASED_RC,  // gboolean
   GST_C2_PARAM_XTRAPARAMS,           // GstStructure
+  GST_C2_PARAM_QUALITY,              // guint32
 };
 
 typedef enum {

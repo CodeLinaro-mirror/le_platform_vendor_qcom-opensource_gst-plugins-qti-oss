@@ -54,6 +54,7 @@ G_DEFINE_TYPE (GstC2VEncoder, gst_c2_venc, GST_TYPE_VIDEO_ENCODER);
 #define DEFAULT_PROP_TEMPORAL_LAYER_NUM   (0xffffffff)
 #define DEFAULT_PROP_FLIP                 (GST_C2_FLIP_NONE)
 #define DEFAULT_PROP_VBV_DELAY            (0x7fffffff)
+#define DEFAULT_PROP_QUALITY              (0xffffffff)
 #define DEFAULT_PROP_HDR_MODE             (GST_C2_HDR_NONE)
 #define DEFAULT_PROP_BITRATE_BOOST_MARGIN (0x7fffffff)
 #define DEFAULT_PROP_TIME_DELTA_BASED_RC  (TRUE)
@@ -97,6 +98,7 @@ enum
   PROP_BITRATE_BOOST_MARGIN,
   PROP_TIME_DELTA_BASED_RC,
   PROP_XTRAPARAMS,
+  PROP_QUALITY,
 };
 
 static GstStaticPadTemplate gst_c2_venc_sink_pad_template =
@@ -861,6 +863,19 @@ gst_c2_venc_setup_parameters (GstC2VEncoder * c2venc,
     }
   }
 
+  if (c2venc->quality != DEFAULT_PROP_QUALITY) {
+    if (c2venc->control_rate != GST_C2_RATE_CTRL_CQ) {
+      GST_WARNING_OBJECT (c2venc, "Quality is only applied when rate control "
+        "is set to constant quality (CQ)!");
+      return FALSE;
+     }
+    success = gst_c2_engine_set_parameter (c2venc->engine,
+      GST_C2_PARAM_QUALITY, GPOINTER_CAST (&(c2venc->quality)));
+    if (!success) {
+      GST_ERROR_OBJECT (c2venc, "Failed to set quality parameter!");
+      return FALSE;
+    }
+  }
   return TRUE;
 }
 
@@ -1846,6 +1861,24 @@ gst_c2_venc_set_property (GObject * object, guint prop_id,
         gst_structure_free (c2venc->xtraparams);
       c2venc->xtraparams = GST_STRUCTURE_CAST (g_value_dup_boxed (value));
       break;
+    case PROP_QUALITY:
+    {
+      c2venc->quality = g_value_get_uint (value);
+
+      if ((c2venc->engine != NULL) &&
+          (c2venc->quality != DEFAULT_PROP_QUALITY)) {
+        if(c2venc->control_rate != GST_C2_RATE_CTRL_CQ) {
+          GST_WARNING_OBJECT (c2venc, "Quality is only applied when rate control "
+            "is set to constant quality (CQ)!");
+          break;
+        }
+        gboolean success = gst_c2_engine_set_parameter (c2venc->engine,
+          GST_C2_PARAM_QUALITY, GPOINTER_CAST (&(c2venc->quality)));
+        if (!success)
+          GST_ERROR_OBJECT (c2venc, "Failed to set quality parameter!");
+      }
+      break;
+    }
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -2018,6 +2051,9 @@ gst_c2_venc_get_property (GObject * object, guint prop_id,
       break;
     case PROP_XTRAPARAMS:
       g_value_set_boxed (value, c2venc->xtraparams);
+      break;
+    case PROP_QUALITY:
+      g_value_set_uint (value, c2venc->quality);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -2267,6 +2303,14 @@ gst_c2_venc_class_init (GstC2VEncoderClass * klass)
           "names can be discovered from the component's supported parameters.",
           GST_TYPE_STRUCTURE,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_READY));
+g_object_class_install_property (gobject, PROP_QUALITY,
+      g_param_spec_uint ("quality", "Quality",
+          "Frame quality used when rate control is constant quality (CQ), "
+          "the higher the better the output quality at the expense of less "
+          "compression efficiency. Valid range is 1 (worst quality) to "
+          "100 (best quality). (0xffffffff=component default)",
+          0, G_MAXUINT, DEFAULT_PROP_QUALITY,
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_PLAYING));
 
   g_signal_new_class_handler ("trigger-iframe", G_TYPE_FROM_CLASS (klass),
       G_SIGNAL_RUN_LAST | G_SIGNAL_ACTION, G_CALLBACK (gst_c2_venc_trigger_iframe),
@@ -2369,6 +2413,7 @@ gst_c2_venc_init (GstC2VEncoder * c2venc)
   c2venc->bitrate_boost_margin = DEFAULT_PROP_BITRATE_BOOST_MARGIN;
   c2venc->time_delta_based_rc = DEFAULT_PROP_TIME_DELTA_BASED_RC;
   c2venc->xtraparams = NULL;
+  c2venc->quality = DEFAULT_PROP_QUALITY;
 
   GST_DEBUG_CATEGORY_INIT (c2_venc_debug, "qtic2venc", 0,
       "QTI c2venc encoder");
